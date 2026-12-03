@@ -29,14 +29,14 @@ pub struct CleanPlan {
 /// Build the plan: filter by safety level, refuse links and protected
 /// paths, drop vanished paths, total bytes, and capture fail-closed snapshots.
 pub fn plan(findings: &[Finding], opts: &CleanOptions) -> CleanPlan {
-    plan_with_snapshot_progress(findings, opts, None)
+    plan_with_mode_and_progress(findings, opts, crate::snapshot::SnapshotMode::Content, None)
 }
 
 /// Fast preview-only plan for interactive dry-runs (`!execute` and no `--save-plan`):
 /// runs all safety, symlink, ancestor, and nesting checks without hashing file contents.
 /// Produced items have `snapshot: None`, so `execute()` still fails closed if ever executed.
 pub fn plan_preview(findings: &[Finding], opts: &CleanOptions) -> CleanPlan {
-    plan_inner(findings, opts, false, None)
+    plan_inner(findings, opts, None, None)
 }
 
 pub fn plan_with_snapshot_progress(
@@ -44,13 +44,35 @@ pub fn plan_with_snapshot_progress(
     opts: &CleanOptions,
     progress: Option<&crate::snapshot::SnapshotProgress>,
 ) -> CleanPlan {
-    plan_inner(findings, opts, true, progress)
+    plan_with_mode_and_progress(
+        findings,
+        opts,
+        crate::snapshot::SnapshotMode::Content,
+        progress,
+    )
+}
+
+pub fn plan_with_mode(
+    findings: &[Finding],
+    opts: &CleanOptions,
+    mode: crate::snapshot::SnapshotMode,
+) -> CleanPlan {
+    plan_with_mode_and_progress(findings, opts, mode, None)
+}
+
+pub fn plan_with_mode_and_progress(
+    findings: &[Finding],
+    opts: &CleanOptions,
+    mode: crate::snapshot::SnapshotMode,
+    progress: Option<&crate::snapshot::SnapshotProgress>,
+) -> CleanPlan {
+    plan_inner(findings, opts, Some(mode), progress)
 }
 
 fn plan_inner(
     findings: &[Finding],
     opts: &CleanOptions,
-    capture_snapshots: bool,
+    snapshot_mode: Option<crate::snapshot::SnapshotMode>,
     progress: Option<&crate::snapshot::SnapshotProgress>,
 ) -> CleanPlan {
     let mut items = Vec::new();
@@ -168,8 +190,8 @@ fn plan_inner(
                     items.push(skip(finding, "duplicate path"));
                     continue;
                 }
-                let snapshot = if capture_snapshots {
-                    match crate::snapshot::capture_with_progress(&path, progress) {
+                let snapshot = if let Some(mode) = snapshot_mode {
+                    match crate::snapshot::capture_mode_with_progress(&path, mode, progress) {
                         Ok(snapshot) => Some(snapshot),
                         Err(error) => {
                             items.push(skip(finding, &format!("cannot snapshot target: {error}")));
@@ -494,8 +516,12 @@ pub fn execute_with_snapshot_progress(
             let mut warnings: Vec<String> = Vec::new();
             let recheck_started = std::time::Instant::now();
             let valid = validate_ancestors(&job.path).and_then(|()| {
-                let now = crate::snapshot::capture_with_progress(&job.path, snapshot_progress)
-                    .map_err(|error| error.to_string())?;
+                let now = crate::snapshot::capture_mode_with_progress(
+                    &job.path,
+                    job.snapshot.mode,
+                    snapshot_progress,
+                )
+                .map_err(|error| error.to_string())?;
                 if now != job.snapshot {
                     return Err(
                         "contents or identity changed since preview; create and approve a new plan"

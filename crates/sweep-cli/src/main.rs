@@ -118,6 +118,9 @@ enum Command {
         /// Skip Docker detection.
         #[arg(long)]
         no_docker: bool,
+        /// Drift verification mode for snapshots: `metadata` (fast: path, size, mtime, file ID) or `content` (full SHA-256 byte hash).
+        #[arg(long, conflicts_with = "from_plan")]
+        verify: Option<String>,
     },
     /// Inspect or explicitly empty the Recycle Bin on selected drives.
     Bin {
@@ -303,9 +306,15 @@ fn run() -> Result<i32> {
             id,
             roots,
             no_docker,
+            verify,
         } => {
             let include = Safety::parse_level(&only)
                 .with_context(|| format!("--only must be safe, caution or all (got {only})"))?;
+            let snapshot_mode = match verify.as_deref().unwrap_or("metadata") {
+                "metadata" => sweep_core::snapshot::SnapshotMode::Metadata,
+                "content" => sweep_core::snapshot::SnapshotMode::Content,
+                other => bail!("--verify must be metadata or content (got {other})"),
+            };
             if json && execute && !yes {
                 bail!("refusing --execute --json without --yes: agents must opt in explicitly");
             }
@@ -342,7 +351,12 @@ fn run() -> Result<i32> {
                 let needs_snapshot = execute || save_plan.is_some();
                 let plan = if needs_snapshot {
                     cleanup_stage("Fingerprinting preview", progress || !json, |counters| {
-                        cleaner::plan_with_snapshot_progress(&findings, &opts, Some(counters))
+                        cleaner::plan_with_mode_and_progress(
+                            &findings,
+                            &opts,
+                            snapshot_mode,
+                            Some(counters),
+                        )
                     })?
                 } else {
                     cleanup_stage("Planning preview", progress || !json, |_| {

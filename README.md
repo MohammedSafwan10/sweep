@@ -71,12 +71,7 @@ their configured cache locations. Choose detector IDs deliberately when previewi
 or cleaning. See the [detector reference](docs/DETECTORS.md) for IDs and cache-location
 environment variables.
 
-**Execute the plan you reviewed.** `--save-plan` captures full file-content hashes,
-entry metadata, and filesystem identities. `--from-plan` loads those exact targets
-without discovering new ones. Before deleting each target, Sweep compares its
-current tree with the snapshot. Changed or unreadable targets are left intact and
-reported as errors; create and approve a new plan to retry. This also protects
-interactive `clean --execute` between its confirmation prompt and execution.
+**Execute the plan you reviewed.** Plain dry-run previews (`sweep clean` without `--save-plan` or `--execute`) skip snapshotting completely for near-instant feedback. `--save-plan` and `--execute` capture fast parallel metadata fingerprints by default (`--verify metadata`: relative paths, entry types, sizes, timestamps, read-only flags, and filesystem volume/file IDs — zero file-content I/O), or full byte-by-byte SHA-256 content hashes with `--verify content`. `--from-plan` loads those exact targets without discovering new ones and automatically rechecks using the exact verification mode recorded in the plan. Changed or unreadable targets are left intact and reported as errors; create and approve a new plan to retry. This also protects interactive `clean --execute` between its confirmation prompt and execution.
 
 Use **v0.5.0 or newer** for parallel content checks and saved-plan schema 2.
 Plans made by v0.4.0 require a fresh preview and approval after upgrading.

@@ -10,11 +10,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotMode {
+    #[default]
+    Content,
+    Metadata,
+}
+
+fn is_content_mode(mode: &SnapshotMode) -> bool {
+    *mode == SnapshotMode::Content
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeSnapshot {
     pub sha256: String,
     pub entries: u64,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "is_content_mode")]
+    pub mode: SnapshotMode,
 }
 
 /// Optional counters shared by planning/rechecking workers. Never carry approval.
@@ -60,18 +74,30 @@ enum OpenKind {
 /// Hash every entry, including empty directories and full file contents.
 /// Entry digests are folded in sorted path order, independent of worker scheduling.
 pub fn capture(root: &Path) -> io::Result<TreeSnapshot> {
-    capture_with_progress(root, None)
+    capture_mode_with_progress(root, SnapshotMode::Content, None)
 }
 
 pub fn capture_with_progress(
     root: &Path,
     progress: Option<&SnapshotProgress>,
 ) -> io::Result<TreeSnapshot> {
+    capture_mode_with_progress(root, SnapshotMode::Content, progress)
+}
+
+pub fn capture_mode(root: &Path, mode: SnapshotMode) -> io::Result<TreeSnapshot> {
+    capture_mode_with_progress(root, mode, None)
+}
+
+pub fn capture_mode_with_progress(
+    root: &Path,
+    mode: SnapshotMode,
+    progress: Option<&SnapshotProgress>,
+) -> io::Result<TreeSnapshot> {
     // One shared pool caps hashing even when independent cleanup jobs are parallel.
     static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
     let pool = POOL
         .get_or_init(|| {
-            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
             rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
                 .thread_name(|n| format!("sweep-snapshot-{n}"))
@@ -80,24 +106,37 @@ pub fn capture_with_progress(
         })
         .as_ref()
         .map_err(|error| io::Error::other(error.clone()))?;
-    capture_in_pool(root, progress, pool)
+    capture_in_pool_with_mode(root, mode, progress, pool)
 }
 
+#[cfg(test)]
 fn capture_in_pool(
     root: &Path,
     progress: Option<&SnapshotProgress>,
     pool: &rayon::ThreadPool,
 ) -> io::Result<TreeSnapshot> {
-    let entries = inventory(root)?;
+    capture_in_pool_with_mode(root, SnapshotMode::Content, progress, pool)
+}
+
+fn capture_in_pool_with_mode(
+    root: &Path,
+    mode: SnapshotMode,
+    progress: Option<&SnapshotProgress>,
+    pool: &rayon::ThreadPool,
+) -> io::Result<TreeSnapshot> {
+    let entries = inventory_in_pool(root, pool)?;
     let mut digest = Sha256::new();
-    digest.update(b"sweep-tree-snapshot-v2\0");
+    match mode {
+        SnapshotMode::Content => digest.update(b"sweep-tree-snapshot-v2\0"),
+        SnapshotMode::Metadata => digest.update(b"sweep-tree-snapshot-meta-v1\0"),
+    }
     let mut bytes = 0_u64;
     // Bound intermediate hashes and open handles, even for a million-entry tree.
     for batch in entries.chunks(512) {
         let hashes: Vec<io::Result<Fingerprint>> = pool.install(|| {
             batch
                 .par_iter()
-                .map(|entry| fingerprint(root, entry, progress))
+                .map(|entry| fingerprint(root, entry, mode, progress))
                 .collect()
         });
         for hash in hashes {
@@ -108,8 +147,8 @@ fn capture_in_pool(
                 .ok_or_else(|| io::Error::other("snapshot byte count overflow"))?;
         }
     }
-    // Recheck every directory after the entire content pass: its children may
-    // have changed while another file was being hashed.
+    // Recheck every directory after the entire pass: its children may
+    // have changed while another entry was being inspected.
     let checks: io::Result<()> = pool.install(|| {
         entries
             .par_iter()
@@ -132,20 +171,28 @@ fn capture_in_pool(
         sha256: format!("{:x}", digest.finalize()),
         entries: entries.len() as u64,
         bytes,
+        mode,
     })
 }
 
+#[cfg(test)]
 fn inventory(root: &Path) -> io::Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(path) = pending.pop() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    inventory_in_pool(root, &pool)
+}
+
+fn inventory_in_pool(root: &Path, pool: &rayon::ThreadPool) -> io::Result<Vec<Entry>> {
+    fn walk(path: PathBuf) -> io::Result<Vec<Entry>> {
         let metadata = fs::symlink_metadata(&path)?;
         if crate::scanner::metadata_is_link_or_reparse(&metadata) {
             return Err(io::Error::other(
                 "snapshot refuses links and reparse points",
             ));
         }
-        let directory_identity = if metadata.is_dir() {
+        if metadata.is_dir() {
             let file = open_no_follow(&path, OpenKind::Directory)?;
             let opened = file.metadata()?;
             if !opened.is_dir()
@@ -154,29 +201,42 @@ fn inventory(root: &Path) -> io::Result<Vec<Entry>> {
             {
                 return Err(io::Error::other("directory changed while taking snapshot"));
             }
-            let mut children = fs::read_dir(&path)?
+            let dir_id = identity(&file)?;
+            let children: Vec<PathBuf> = fs::read_dir(&path)?
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<io::Result<Vec<_>>>()?;
-            children.sort();
-            pending.extend(children.into_iter().rev());
-            Some(identity(&file)?)
+            let mut out = vec![Entry {
+                path,
+                metadata,
+                directory_identity: Some(dir_id),
+            }];
+            let sub_results: Vec<io::Result<Vec<Entry>>> =
+                children.into_par_iter().map(walk).collect();
+            for res in sub_results {
+                out.extend(res?);
+            }
+            Ok(out)
         } else if metadata.is_file() {
-            None
+            Ok(vec![Entry {
+                path,
+                metadata,
+                directory_identity: None,
+            }])
         } else {
-            return Err(io::Error::other("snapshot refuses special files"));
-        };
-        entries.push(Entry {
-            path,
-            metadata,
-            directory_identity,
-        });
+            Err(io::Error::other("snapshot refuses special files"))
+        }
     }
+
+    let mut entries = pool.install(|| walk(root.to_path_buf()))?;
+    // Deterministic sorted path order so worker count never changes the digest.
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
 
 fn fingerprint(
     root: &Path,
     entry: &Entry,
+    mode: SnapshotMode,
     progress: Option<&SnapshotProgress>,
 ) -> io::Result<Fingerprint> {
     let mut digest = Sha256::new();
@@ -193,6 +253,22 @@ fn fingerprint(
     digest.update(&metadata);
     let (id, bytes) = if let Some(id) = entry.directory_identity {
         (id, 0)
+    } else if mode == SnapshotMode::Metadata {
+        let file = open_no_follow(&entry.path, OpenKind::FileMetadata)?;
+        let opened = file.metadata()?;
+        if !opened.is_file()
+            || crate::scanner::metadata_is_link_or_reparse(&opened)
+            || metadata_digest(&opened)? != metadata
+        {
+            return Err(io::Error::other("file changed while taking snapshot"));
+        }
+        let id = identity(&file)?;
+        let bytes = opened.len();
+        if let Some(progress) = progress {
+            progress.files.fetch_add(1, Ordering::Relaxed);
+            progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        (id, bytes)
     } else {
         let mut file = open_no_follow(&entry.path, OpenKind::FileContents)?;
         let opened = file.metadata()?;
@@ -204,7 +280,7 @@ fn fingerprint(
         }
         let id = identity(&file)?;
         let mut content = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = [0_u8; 256 * 1024];
         let mut bytes = 0_u64;
         loop {
             let count = file.read(&mut buffer)?;
@@ -381,9 +457,41 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         let entries = inventory(&path).unwrap();
         fs::write(&path, b"longer replacement").unwrap();
-        assert!(fingerprint(&path, &entries[0], None).is_err());
+        assert!(fingerprint(&path, &entries[0], SnapshotMode::Content, None).is_err());
         fs::remove_file(&path).unwrap();
-        assert!(fingerprint(&path, &entries[0], None).is_err());
+        assert!(fingerprint(&path, &entries[0], SnapshotMode::Content, None).is_err());
+    }
+
+    #[test]
+    fn metadata_mode_is_deterministic_and_detects_structural_and_size_changes() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("sub")).unwrap();
+        fs::write(root.path().join("sub/a.bin"), b"hello").unwrap();
+        let mut expected = None;
+        for workers in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            let snap =
+                capture_in_pool_with_mode(root.path(), SnapshotMode::Metadata, None, &pool)
+                    .unwrap();
+            assert_eq!(snap.mode, SnapshotMode::Metadata);
+            assert_eq!((snap.entries, snap.bytes), (3, 5));
+            if let Some(prev) = &expected {
+                assert_eq!(&snap, prev);
+            }
+            expected = Some(snap);
+        }
+        let before = expected.unwrap();
+        // Size change must change metadata digest.
+        fs::write(root.path().join("sub/a.bin"), b"hello world").unwrap();
+        let after_size = capture_mode(root.path(), SnapshotMode::Metadata).unwrap();
+        assert_ne!(after_size, before);
+        // Added file must change metadata digest.
+        fs::write(root.path().join("sub/b.bin"), b"x").unwrap();
+        let after_add = capture_mode(root.path(), SnapshotMode::Metadata).unwrap();
+        assert_ne!(after_add, after_size);
     }
 
     #[cfg(unix)]

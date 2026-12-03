@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.2 — 2026-12-03
+
+- **Blazing-fast metadata snapshots by default (`--verify metadata`):** Saved plans (`--save-plan`) and executions (`--execute`) now default to parallel metadata fingerprinting (`relative path`, `entry type`, `size`, `mtime`/`ctime`, `readonly`, and `volume + file index/inode`) without reading gigabytes of cache file contents — cutting 70+ GiB plan/recheck times from minutes to seconds while still catching added, removed, renamed, resized, modified, or replaced entries and refusing links/reparse points.
+- **Opt-in full byte hashing (`--verify content`):** Full SHA-256 content verification remains available via `--verify content`, and `--from-plan` always rechecks using the exact mode recorded in the saved plan (covered by `plan_id` checksum).
+- **Parallel directory inventory & larger read buffer:** Snapshot directory traversal now runs in parallel across the shared rayon pool (up to 16 workers) with deterministic sorted path folding, and content mode uses a 256 KiB read buffer.
+
+## v0.5.1 — 2026-11-25
+
+- Plain dry-run previews (`sweep clean` without `--execute` or `--save-plan`) skip snapshot hashing completely.
+- Respects `PNPM_HOME` / `PNPM_STORE_DIR` environment variables in pnpm cache detection.
+
 ## v0.5.0 — 2026-10-26
 
 - Full-content fingerprints now use a shared pool of at most eight workers,
