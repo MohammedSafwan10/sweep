@@ -1113,8 +1113,16 @@ fn delete_path(path: &Path, is_dir: bool, to_trash: bool) -> Result<(), String> 
         return trash::delete(path).map_err(|e| e.to_string());
     }
     if is_dir {
-        // Handles Windows long paths and read-only trees.
-        return remove_dir_all::remove_dir_all(path).map_err(|e| e.to_string());
+        let (_, errs) = delete_tree(path);
+        return if path.exists() {
+            Err(if errs.is_empty() {
+                "tree still exists after deletion".to_string()
+            } else {
+                errs.join("; ")
+            })
+        } else {
+            Ok(())
+        };
     }
     #[cfg(windows)]
     {

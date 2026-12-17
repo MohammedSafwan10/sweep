@@ -540,3 +540,72 @@ fn clean_older_than_skips_fresh_projects_and_keeps_stale_ones() {
     assert_eq!(removed.len(), 1);
     assert!(removed[0]["path"].as_str().unwrap().contains("stale"));
 }
+
+#[test]
+fn find_stats_and_dupes_cli_json_contracts() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("vids")).unwrap();
+    fs::create_dir_all(tmp.path().join("backup")).unwrap();
+    let payload = vec![55u8; 4096];
+    fs::write(tmp.path().join("vids/clip.mp4"), &payload).unwrap();
+    fs::write(tmp.path().join("backup/clip_copy.mp4"), &payload).unwrap();
+    fs::write(tmp.path().join("vids/notes.log"), vec![1u8; 512]).unwrap();
+
+    // 1. sweep find --category video --json
+    let find_out = sweep()
+        .args([
+            "find",
+            &tmp.path().display().to_string(),
+            "--category",
+            "video",
+            "--min-size",
+            "1KB",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let find_val: Value = serde_json::from_slice(&find_out).unwrap();
+    assert_eq!(find_val["schema_version"], 1);
+    assert_eq!(find_val["matched_total"], 2);
+    assert_eq!(find_val["total_bytes"], 8192);
+
+    // 2. sweep stats --json
+    let stats_out = sweep()
+        .args([
+            "stats",
+            &tmp.path().display().to_string(),
+            "--min-size",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stats_val: Value = serde_json::from_slice(&stats_out).unwrap();
+    assert_eq!(stats_val["total_bytes"], 8704);
+    assert_eq!(stats_val["extensions"][0]["extension"], ".mp4");
+    assert_eq!(stats_val["extensions"][0]["files"], 2);
+
+    // 3. sweep dupes --min-size 1KB --json
+    let dupes_out = sweep()
+        .args([
+            "dupes",
+            &tmp.path().display().to_string(),
+            "--min-size",
+            "1KB",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let dupes_val: Value = serde_json::from_slice(&dupes_out).unwrap();
+    assert_eq!(dupes_val["total_groups"], 1);
+    assert_eq!(dupes_val["total_wasted_bytes"], 4096);
+}

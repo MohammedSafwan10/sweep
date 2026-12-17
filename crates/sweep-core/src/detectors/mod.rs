@@ -10,8 +10,10 @@ pub mod android;
 pub mod angular;
 pub mod browser;
 pub mod cargo;
+pub mod creative_caches;
 pub mod docker;
 pub mod dotnet;
+pub mod extra_pkg_caches;
 pub mod flutter;
 pub mod gocache;
 pub mod gradle;
@@ -21,6 +23,7 @@ pub mod pip_cache;
 pub mod pubcache;
 pub mod pycache;
 pub mod pytest_caches;
+pub mod system_caches;
 pub mod temp;
 pub mod uv_cache;
 pub mod vite;
@@ -37,10 +40,12 @@ use std::path::{Path, PathBuf};
 pub struct Ctx {
     pub home: PathBuf,
     pub local_app_data: PathBuf,
+    pub roaming_app_data: PathBuf,
     pub cargo_home: PathBuf,
     pub rustup_home: PathBuf,
     pub pub_cache: PathBuf,
     pub android_sdk: Option<PathBuf>,
+    pub android_avd_home: PathBuf,
     pub npm_cache: PathBuf,
     pub pnpm_store: PathBuf,
     pub yarn_cache: PathBuf,
@@ -57,6 +62,8 @@ pub struct Ctx {
     pub torch_cache: PathBuf,
     pub whisper_cache: PathBuf,
     pub ollama_models: PathBuf,
+    pub scoop_cache: PathBuf,
+    pub conda_pkgs_dirs: Vec<(String, PathBuf)>,
     pub docker_data_files: Vec<PathBuf>,
     /// Roots walked to find project artifact dirs (target/, build/, ...).
     pub project_roots: Vec<PathBuf>,
@@ -73,6 +80,9 @@ impl Ctx {
         let local_app_data = var_path("LOCALAPPDATA")
             .or_else(|| directories::BaseDirs::new().map(|b| b.data_local_dir().to_path_buf()))
             .unwrap_or_else(|| home.join("AppData").join("Local"));
+        let roaming_app_data = var_path("APPDATA")
+            .or_else(|| directories::BaseDirs::new().map(|b| b.config_dir().to_path_buf()))
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"));
         let cargo_home = var_path("CARGO_HOME").unwrap_or_else(|| home.join(".cargo"));
         let rustup_home = var_path("RUSTUP_HOME").unwrap_or_else(|| home.join(".rustup"));
         let pub_cache =
@@ -83,6 +93,9 @@ impl Ctx {
                 let p = local_app_data.join("Android").join("Sdk");
                 p.is_dir().then_some(p)
             });
+        let android_avd_home = var_path("ANDROID_AVD_HOME")
+            .or_else(|| var_path("ANDROID_USER_HOME").map(|p| p.join("avd")))
+            .unwrap_or_else(|| home.join(".android").join("avd"));
         let npm_cache = var_path("npm_config_cache")
             .or_else(|| var_path("NPM_CONFIG_CACHE"))
             .unwrap_or_else(|| {
@@ -151,6 +164,29 @@ impl Ctx {
         let whisper_cache = xdg_or_home_cache(&home).join("whisper");
         let ollama_models =
             var_path("OLLAMA_MODELS").unwrap_or_else(|| home.join(".ollama").join("models"));
+        let scoop_cache = var_path("SCOOP_CACHE")
+            .or_else(|| var_path("SCOOP").map(|p| p.join("cache")))
+            .unwrap_or_else(|| home.join("scoop").join("cache"));
+        let mut conda_pkgs_dirs: Vec<(String, PathBuf)> = Vec::new();
+        if let Some(raw) = std::env::var_os("CONDA_PKGS_DIRS") {
+            for p in std::env::split_paths(&raw) {
+                if !p.as_os_str().is_empty() {
+                    conda_pkgs_dirs.push(("CONDA_PKGS_DIRS".to_string(), p));
+                }
+            }
+        }
+        if let Some(mamba) = var_path("MAMBA_ROOT_PREFIX") {
+            conda_pkgs_dirs.push(("MAMBA_ROOT_PREFIX/pkgs".to_string(), mamba.join("pkgs")));
+        }
+        for name in [
+            "miniconda3",
+            "anaconda3",
+            "miniforge3",
+            "mambaforge",
+            "micromamba",
+        ] {
+            conda_pkgs_dirs.push((format!("{name}/pkgs"), home.join(name).join("pkgs")));
+        }
         let docker_data_files = vec![
             local_app_data
                 .join("Docker")
@@ -170,10 +206,12 @@ impl Ctx {
         Self {
             home,
             local_app_data,
+            roaming_app_data,
             cargo_home,
             rustup_home,
             pub_cache,
             android_sdk,
+            android_avd_home,
             npm_cache,
             pnpm_store,
             yarn_cache,
@@ -188,6 +226,8 @@ impl Ctx {
             torch_cache,
             whisper_cache,
             ollama_models,
+            scoop_cache,
+            conda_pkgs_dirs,
             docker_data_files,
             project_roots,
             docker_enabled: true,
@@ -221,7 +261,17 @@ impl Ctx {
             self.temp_dir.clone(),
             self.go_build_cache.clone(),
             self.go_mod_cache.clone(),
+            self.home.join(".m2"),
+            self.home.join(".android"),
+            self.home.join("scoop"),
+            self.scoop_cache.clone(),
         ];
+        for (_, p) in &self.conda_pkgs_dirs {
+            if let Some(parent) = p.parent() {
+                roots.push(parent.to_path_buf());
+            }
+            roots.push(p.clone());
+        }
         if let Some(sdk) = &self.android_sdk {
             roots.push(sdk.clone());
         }
@@ -235,13 +285,16 @@ impl Ctx {
     /// agents that want to scan a sandbox before touching the real PC).
     pub fn for_tests(root: &Path) -> Self {
         let local = root.join("AppData").join("Local");
+        let roaming = root.join("AppData").join("Roaming");
         Self {
             home: root.to_path_buf(),
             local_app_data: local.clone(),
+            roaming_app_data: roaming,
             cargo_home: root.join(".cargo"),
             rustup_home: root.join(".rustup"),
             pub_cache: local.join("Pub").join("Cache"),
             android_sdk: Some(local.join("Android").join("Sdk")),
+            android_avd_home: root.join(".android").join("avd"),
             npm_cache: local.join("npm-cache"),
             pnpm_store: local.join("pnpm").join("store"),
             yarn_cache: local.join("Yarn").join("Cache"),
@@ -257,6 +310,11 @@ impl Ctx {
             torch_cache: root.join(".cache").join("torch"),
             whisper_cache: root.join(".cache").join("whisper"),
             ollama_models: root.join(".ollama").join("models"),
+            scoop_cache: root.join("scoop").join("cache"),
+            conda_pkgs_dirs: vec![(
+                "miniconda3/pkgs".to_string(),
+                root.join("miniconda3").join("pkgs"),
+            )],
             docker_data_files: vec![local.join("Docker").join("docker_data.vhdx")],
             project_roots: vec![root.join("projects")],
             docker_enabled: true,
@@ -353,6 +411,9 @@ pub fn all_detectors() -> Vec<Box<dyn Detector>> {
         Box::new(browser::BrowserCacheDetector),
         Box::new(docker::DockerDetector),
         Box::new(temp::TempDetector),
+        Box::new(system_caches::SystemCachesDetector),
+        Box::new(creative_caches::CreativeCachesDetector),
+        Box::new(extra_pkg_caches::ExtraPkgCachesDetector),
         Box::new(winupdate::WindowsUpdateDetector),
     ]
 }

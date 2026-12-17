@@ -180,6 +180,87 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Fast parallel search & filter by extension, category, glob, name, size, or age.
+    Find {
+        /// Root directory to search.
+        path: PathBuf,
+        /// Filter by comma-separated extensions (e.g. --ext mp4,zip,apk).
+        #[arg(long, value_delimiter = ',')]
+        ext: Vec<String>,
+        /// Built-in file category: video, archive, model, image, audio, installer, disk-image, log.
+        #[arg(long)]
+        category: Option<String>,
+        /// Case-insensitive substring match on file/directory name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Case-insensitive glob match on file/directory name (supports * and ?).
+        #[arg(long)]
+        glob: Option<String>,
+        /// Minimum file size (e.g. 100MB, 1GiB).
+        #[arg(long, default_value = "0", value_parser = parse_size)]
+        min_size: u64,
+        /// Maximum file size (e.g. 10GB).
+        #[arg(long, value_parser = parse_size)]
+        max_size: Option<u64>,
+        /// Only match entries modified older than DURATION (e.g. 30d, 12h).
+        #[arg(long, value_parser = detectors::parse_duration)]
+        older_than: Option<std::time::Duration>,
+        /// Only match entries modified newer than DURATION (e.g. 7d, 24h).
+        #[arg(long, value_parser = detectors::parse_duration)]
+        newer_than: Option<std::time::Duration>,
+        /// Match files only.
+        #[arg(long, conflicts_with = "dirs_only")]
+        files_only: bool,
+        /// Match directories only.
+        #[arg(long, conflicts_with = "files_only")]
+        dirs_only: bool,
+        /// Stay on the same filesystem as PATH.
+        #[arg(long)]
+        same_fs: bool,
+        /// Sort results by: size (default, largest first), mtime (oldest first), or name.
+        #[arg(long, default_value = "size")]
+        sort: String,
+        /// Maximum number of results to display.
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        /// Machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// WizTree-style disk breakdown by file extension.
+    Stats {
+        /// Root directory to analyze.
+        path: PathBuf,
+        /// Top N extensions to display.
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+        /// Hide extensions totaling less than this size.
+        #[arg(long, default_value = "1MB", value_parser = parse_size)]
+        min_size: u64,
+        /// Stay on the same filesystem as PATH.
+        #[arg(long)]
+        same_fs: bool,
+        /// Machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fast 3-stage duplicate large-file finder (size -> partial hash -> full SHA-256).
+    Dupes {
+        /// Root directory to scan for duplicates.
+        path: PathBuf,
+        /// Minimum file size to consider (default 10MB).
+        #[arg(long, default_value = "10MB", value_parser = parse_size)]
+        min_size: u64,
+        /// Maximum duplicate groups to show (ranked by wasted bytes).
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+        /// Stay on the same filesystem as PATH.
+        #[arg(long)]
+        same_fs: bool,
+        /// Machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect or explicitly empty the Recycle Bin on selected drives.
     Bin {
         /// Drive letter to inspect or empty (repeatable, e.g. --drive C --drive D).
@@ -536,6 +617,177 @@ fn run() -> Result<i32> {
             min_delta,
             json,
         } => run_diff(&before, after.as_deref(), live, top, min_delta, json),
+        Command::Find {
+            path,
+            ext,
+            category,
+            name,
+            glob,
+            min_size,
+            max_size,
+            older_than,
+            newer_than,
+            files_only,
+            dirs_only,
+            same_fs,
+            sort,
+            top,
+            json,
+        } => {
+            let had_ext_flag = !ext.is_empty();
+            let mut extensions: Vec<String> = ext
+                .into_iter()
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if had_ext_flag && extensions.is_empty() {
+                bail!("--ext must specify at least one non-empty file extension");
+            }
+            if let Some(cat) = &category {
+                let Some(cat_exts) = sweep_core::search::category_extensions(cat) else {
+                    bail!("unknown --category `{cat}` (use: video, archive, model, image, audio, installer, disk-image, log)");
+                };
+                extensions.extend(cat_exts.iter().map(|s| (*s).to_string()));
+            }
+            if let Some(max) = max_size {
+                if min_size > max {
+                    bail!("--min-size cannot exceed --max-size");
+                }
+            }
+            if dirs_only && (min_size > 0 || max_size.is_some()) {
+                bail!("--dirs-only cannot be combined with --min-size or --max-size (use `sweep scan` for directory sizes)");
+            }
+            if let (Some(old), Some(new)) = (older_than, newer_than) {
+                if old >= new {
+                    bail!("--older-than must be strictly smaller than --newer-than to match a non-empty age range");
+                }
+            }
+            let sort = sweep_core::search::FindSort::parse(&sort)
+                .with_context(|| format!("--sort must be size, mtime, or name (got {sort})"))?;
+            let opts = sweep_core::search::FindOptions {
+                extensions,
+                name_contains: name,
+                glob,
+                min_bytes: min_size,
+                max_bytes: max_size,
+                older_than,
+                newer_than,
+                files_only,
+                dirs_only,
+                same_filesystem: same_fs,
+                sort,
+                top,
+            };
+            let report = sweep_core::search::find_entries(&path, &opts)
+                .with_context(|| format!("cannot search {}", path.display()))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Found {} matches ({}) under {} (showing {}):",
+                    report.matched_total,
+                    format_bytes(report.total_bytes),
+                    report.root.display(),
+                    report.entries.len()
+                );
+                println!("{:-<64}", "");
+                for e in &report.entries {
+                    let kind = if e.is_dir { "d" } else { "f" };
+                    let size_col = if e.is_dir {
+                        "-".to_string()
+                    } else {
+                        format_bytes(e.bytes)
+                    };
+                    println!("{:>10}  [{kind}]  {}", size_col, e.path.display());
+                }
+                if report.skipped_errors > 0 {
+                    eprintln!(
+                        "Note: skipped {} unreadable entries (permission denied or vanished).",
+                        report.skipped_errors
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Command::Stats {
+            path,
+            top,
+            min_size,
+            same_fs,
+            json,
+        } => {
+            let report = sweep_core::search::extension_stats(&path, top, min_size, same_fs)
+                .with_context(|| format!("cannot compute stats for {}", path.display()))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Extension breakdown for {} ({} across {} files):",
+                    report.root.display(),
+                    format_bytes(report.total_bytes),
+                    report.total_files
+                );
+                println!("{:-<64}", "");
+                for e in &report.extensions {
+                    println!(
+                        "{:>10}  {:>5.1}%  {:>8} files  {}",
+                        format_bytes(e.bytes),
+                        e.percent,
+                        e.files,
+                        e.extension
+                    );
+                }
+                if report.skipped_errors > 0 {
+                    eprintln!(
+                        "Note: skipped {} unreadable entries (permission denied or vanished).",
+                        report.skipped_errors
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Command::Dupes {
+            path,
+            min_size,
+            top,
+            same_fs,
+            json,
+        } => {
+            let report = sweep_core::search::find_dupes(&path, min_size, top, same_fs)
+                .with_context(|| format!("cannot scan duplicates in {}", path.display()))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Duplicate files (>= {}) in {}: {} groups, {} wasted:",
+                    format_bytes(report.min_bytes),
+                    report.root.display(),
+                    report.total_groups,
+                    format_bytes(report.total_wasted_bytes)
+                );
+                println!("{:-<64}", "");
+                for g in &report.groups {
+                    let short_hash = g.sha256.get(..12).unwrap_or(&g.sha256);
+                    println!(
+                        "{:>10} wasted ({} × {} copies) [{}]",
+                        format_bytes(g.wasted_bytes),
+                        format_bytes(g.bytes_each),
+                        g.paths.len(),
+                        short_hash
+                    );
+                    for p in &g.paths {
+                        println!("    {}", p.display());
+                    }
+                }
+                if report.skipped_errors > 0 {
+                    eprintln!(
+                        "Note: skipped {} unreadable entries (permission denied or vanished).",
+                        report.skipped_errors
+                    );
+                }
+            }
+            Ok(0)
+        }
         Command::Bin {
             drive,
             execute,

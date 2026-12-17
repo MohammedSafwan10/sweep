@@ -10,6 +10,7 @@ pub mod model;
 pub mod recycle;
 pub mod saved_plan;
 pub mod scanner;
+pub mod search;
 pub mod snapshot;
 mod space;
 

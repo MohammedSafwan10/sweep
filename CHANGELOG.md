@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.8.0 — 2026-12-17
+
+- **New `sweep find <PATH>` parallel search & filter:** Search across drives/folders by `--ext`, built-in `--category` (`video`, `archive`, `model`, `image`, `audio`, `installer`, `disk-image`, `log`), `--glob`, `--name`, `--min-size`/`--max-size`, `--older-than`/`--newer-than`, `--files-only`/`--dirs-only`, `--sort size|mtime|name`, and `--json`.
+- **New `sweep stats <PATH>` (WizTree-style extension breakdown):** Parallel thread-local aggregation ranking file extensions by total bytes, file count, and disk percentage (`--json` ready).
+- **New `sweep dupes <PATH>` (3-stage fast duplicate large-file finder):** Size-bucket → parallel first+last 64 KiB partial SHA-256 → full SHA-256 only on collisions, ranked by wasted bytes.
+- **3 New High-Value Detectors:**
+  - `system-caches`: Windows CrashDumps, NVIDIA `DXCache` / `GLCache`, and Windows Delivery Optimization cache (`Manual`).
+  - `creative-caches`: Adobe Media Cache (`Safe`), Android AVD Emulators (`Manual`), and WSL2 distro virtual disks `ext4.vhdx` (`Manual`).
+  - `extra-pkg-caches`: Maven `~/.m2/repository`, Conda/Mamba `pkgs`, Scoop download cache, and macOS Xcode `DerivedData`.
+
 ## v0.7.0 — 2026-12-17
 
 - **Single-syscall Windows snapshot probes (`probe_handle`):** Combined `file.metadata()` and `identity()` into a single `GetFileInformationByHandle` call per file/directory with version-stable binary metadata digests (no `DefaultHasher` on `SystemTime`).
