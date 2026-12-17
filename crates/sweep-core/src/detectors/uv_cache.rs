@@ -1,8 +1,10 @@
-//! uv cache: report-only in v1.
+//! uv cache: report-only by default, or lock-verified Caution removal with `--include-caches`.
 //!
-//! uv explicitly documents direct cache modification as unsafe, so sweep
-//! reports the size and points at uv's own commands (`uv cache clean`,
-//! `uv cache prune`). The finding is Manual and never auto-deleted.
+//! uv documents direct cache modification as unsafe while uv is running, so by
+//! default sweep reports the size and points at uv's own commands (`uv cache clean`,
+//! `uv cache prune`). When `--include-caches` is passed AND the `.lock` file is
+//! provably unlocked, sweep emits a Caution `RemovePath` finding and re-checks the
+//! lock immediately before deletion.
 //!
 //! The cache lock (`.lock`) tells us whether a uv process is using the
 //! cache right now — `uvx`-launched tools (MCP servers) hold it for their
@@ -36,25 +38,36 @@ impl Detector for UvCacheDetector {
         if ctx.uv_cache.is_dir() {
             let (bytes, _) = size_of_dir(&ctx.uv_cache);
             if bytes > 0 {
-                let in_use = cache_in_use(&ctx.uv_cache) == Some(true);
+                let lock_state = cache_in_use(&ctx.uv_cache);
+                let in_use = lock_state == Some(true);
+                let can_auto_clean = ctx.include_managed_caches && lock_state == Some(false);
                 out.push(Finding {
                     detector_id: self.id().to_string(),
                     label: "uv cache".to_string(),
                     bytes,
                     safety: Safety::Caution,
-                    detail: if in_use {
+                    detail: if can_auto_clean {
+                        "uv's cache (lock verified free; enabled via --include-caches)."
+                            .to_string()
+                    } else if in_use {
                         "uv's cache — a uv process is using it right now (cache lock held). Direct modification is unsafe per uv docs.".to_string()
                     } else {
-                        "uv's cache. Direct modification is unsafe per uv docs; use uv itself."
+                        "uv's cache. Pass --include-caches --only caution when idle, or run `uv cache clean`."
                             .to_string()
                     },
-                    action: CleanAction::Manual {
-                        instructions: if in_use {
-                            "Close the uv/uvx process using this cache (uvx-launched tools and MCP servers hold the lock for their lifetime), then run `uv cache prune` or `uv cache clean`. Tip: set UV_LOCK_TIMEOUT=10 to fail fast instead of uv's 300s wait.".to_string()
-                        } else {
-                            "Run `uv cache prune` (safe refresh) or `uv cache clean` (full wipe)."
-                                .to_string()
-                        },
+                    action: if can_auto_clean {
+                        CleanAction::RemovePath {
+                            path: ctx.uv_cache.clone(),
+                        }
+                    } else {
+                        CleanAction::Manual {
+                            instructions: if in_use {
+                                "Close the uv/uvx process using this cache (uvx-launched tools and MCP servers hold the lock for their lifetime), then run `uv cache prune` or `uv cache clean`. Tip: set UV_LOCK_TIMEOUT=10 to fail fast instead of uv's 300s wait.".to_string()
+                            } else {
+                                "Run `uv cache prune` (safe refresh), `uv cache clean` (full wipe), or re-run with `--include-caches --only caution`."
+                                    .to_string()
+                            },
+                        }
                     },
                 });
             }
@@ -89,16 +102,26 @@ impl Detector for UvCacheDetector {
 /// fs4's `try_lock_exclusive` follows flock/LockFileEx semantics:
 /// `Ok(true)` = we acquired it (nobody else holds it), `Ok(false)` =
 /// another process holds it, `Err` = could not determine.
-fn cache_in_use(cache_dir: &Path) -> Option<bool> {
+pub(crate) fn cache_in_use(cache_dir: &Path) -> Option<bool> {
     let lock_path = cache_dir.join(".lock");
-    if !lock_path.exists() {
-        return Some(false);
+    match std::fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+        Ok(meta) if crate::scanner::metadata_is_link_or_reparse(&meta) || !meta.is_file() => {
+            return None;
+        }
+        Ok(_) => {}
     }
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&lock_path)
-        .ok()?;
+    {
+        Ok(f) => f,
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(32) => return Some(true),
+        Err(_) => return None,
+    };
     match file.try_lock_exclusive() {
         Ok(true) => {
             // Explicit UFCS: `File::unlock` became an inherent std method in

@@ -6,6 +6,7 @@
 
 use super::{dir_finding, Ctx, Detector};
 use crate::model::{CleanAction, Finding, Safety};
+use fs4::fs_std::FileExt;
 use std::path::Path;
 
 pub struct GradleDetector;
@@ -38,11 +39,12 @@ impl Detector for GradleDetector {
             if parse_dist_version(name).is_none() {
                 continue;
             }
-            if let Some(f) = manual_finding(
+            if let Some(f) = gradle_finding(
                 self.id(),
                 format!("gradle wrapper dist ({name})"),
                 &dists.join(name),
                 "Older Gradle distribution; an active build may still use it.",
+                ctx.include_managed_caches,
             ) {
                 out.push(f);
             }
@@ -59,23 +61,39 @@ impl Detector for GradleDetector {
             .max();
         for name in &cache_versions {
             if newest_cache.as_ref().is_some_and(|(_, n)| *n == name) {
+                // For the newest Gradle version, also surface its regenerable
+                // `transforms` cache when `--include-caches` is enabled (often 10+ GiB).
+                if ctx.include_managed_caches {
+                    let transforms = caches.join(name).join("transforms");
+                    if let Some(f) = gradle_finding(
+                        self.id(),
+                        format!("gradle transforms cache ({name})"),
+                        &transforms,
+                        "Gradle artifact transforms cache; regenerated automatically on next build.",
+                        true,
+                    ) {
+                        out.push(f);
+                    }
+                }
                 continue;
             }
-            if let Some(f) = manual_finding(
+            if let Some(f) = gradle_finding(
                 self.id(),
                 format!("gradle version cache ({name})"),
                 &caches.join(name),
                 "Older Gradle version cache; an active daemon may still use it.",
+                ctx.include_managed_caches,
             ) {
                 out.push(f);
             }
         }
         // Shared dependency cache may be in use and is expensive to restore.
-        if let Some(f) = manual_finding(
+        if let Some(f) = gradle_finding(
             self.id(),
             "gradle dependency cache (modules-2)".to_string(),
             &caches.join("modules-2"),
             "Shared dependency artifacts may be in use. Clearing forces a full re-download.",
+            ctx.include_managed_caches,
         ) {
             out.push(f);
         }
@@ -83,15 +101,100 @@ impl Detector for GradleDetector {
     }
 }
 
-fn manual_finding(id: &'static str, label: String, path: &Path, detail: &str) -> Option<Finding> {
+fn gradle_finding(
+    id: &'static str,
+    label: String,
+    path: &Path,
+    detail: &str,
+    include_managed_caches: bool,
+) -> Option<Finding> {
     let mut finding = dir_finding(id, label, path, Safety::Caution, detail)?;
+    let lock_state = if include_managed_caches {
+        cache_in_use(path)
+    } else {
+        None
+    };
+    if include_managed_caches && lock_state == Some(false) {
+        finding.detail = format!("{detail} (lock verified free; enabled via --include-caches)");
+        return Some(finding);
+    }
+    let locked_note = match (include_managed_caches, lock_state) {
+        (true, Some(true)) => "A Gradle daemon currently holds a lock here. ",
+        (true, None) => "Could not verify Gradle lock state here. ",
+        _ => "",
+    };
     finding.action = CleanAction::Manual {
         instructions: format!(
-            "Stop Gradle builds and daemons, verify no project needs this cache, then use Gradle's cleanup or remove only {}.",
+            "{locked_note}Stop Gradle builds and daemons (`gradlew --stop`), verify no project needs this cache, then re-run with `--include-caches --only caution` or remove only {}.",
             path.display()
         ),
     };
     Some(finding)
+}
+
+/// Probe Gradle lock files (`*.lock`, `*.lck`) up to 2 levels deep inside `dir`.
+/// Returns `Some(true)` if any lock is held (or sharing-violated), `Some(false)`
+/// if all found locks are free (or none exist), and `None` if any directory or
+/// entry cannot be safely inspected (fail-closed).
+pub(crate) fn cache_in_use(dir: &Path) -> Option<bool> {
+    if !dir.is_dir() || crate::scanner::is_link_or_reparse(dir) {
+        return Some(false);
+    }
+    let mut queue = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            return None;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return None;
+            };
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                return None;
+            };
+            if ft.is_symlink() || crate::scanner::is_link_or_reparse(&path) {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < 2 {
+                    // Skip massive content-only subdirs where Gradle never stores lock files.
+                    let skip_content = entry.file_name().to_str().is_some_and(|n| {
+                        n.eq_ignore_ascii_case("files-2.1") || n.eq_ignore_ascii_case("transformed")
+                    });
+                    if !skip_content {
+                        queue.push((path, depth + 1));
+                    }
+                }
+            } else if ft.is_file() {
+                let is_lock = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("lock") || ext.eq_ignore_ascii_case("lck")
+                    });
+                if is_lock {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                    {
+                        Ok(file) => match file.try_lock_exclusive() {
+                            Ok(true) => {
+                                let _ = fs4::fs_std::FileExt::unlock(&file);
+                            }
+                            Ok(false) => return Some(true),
+                            Err(_) => return Some(true),
+                        },
+                        // On Windows, a sharing violation when opening a lock
+                        // file means another process holds it exclusively.
+                        Err(_) => return Some(true),
+                    }
+                }
+            }
+        }
+    }
+    Some(false)
 }
 
 /// `gradle-8.13-all` -> (8, 13, 0). Accepts `-bin`/`-all` suffixes.
@@ -181,5 +284,28 @@ mod tests {
         assert_eq!(super::parse_dist_version("custom-distro"), None);
         assert_eq!(super::parse_simple_version("9.3"), Some((9, 3, 0)));
         assert_eq!(super::parse_simple_version("nope"), None);
+    }
+
+    #[test]
+    fn include_managed_caches_unlocks_idle_gradle_caches_and_transforms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = Ctx::for_tests(tmp.path());
+        ctx.include_managed_caches = true;
+        let old_cache = ctx.gradle_home.join("caches").join("8.11");
+        let new_transforms = ctx
+            .gradle_home
+            .join("caches")
+            .join("9.6.0")
+            .join("transforms");
+        fs::create_dir_all(&old_cache).unwrap();
+        fs::create_dir_all(&new_transforms).unwrap();
+        write_sized(&old_cache.join("a"), 100);
+        write_sized(&new_transforms.join("b"), 250);
+
+        let findings = super::GradleDetector.scan(&ctx);
+        assert_eq!(findings.len(), 2);
+        assert!(findings
+            .iter()
+            .all(|f| matches!(f.action, crate::model::CleanAction::RemovePath { .. })));
     }
 }

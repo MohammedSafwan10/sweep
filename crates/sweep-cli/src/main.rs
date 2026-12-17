@@ -79,6 +79,9 @@ enum Command {
         /// Skip Docker detection (useful when the daemon is down).
         #[arg(long)]
         no_docker: bool,
+        /// Include lock-verified idle uv & Gradle caches as removable Caution findings.
+        #[arg(long)]
+        include_caches: bool,
     },
     /// Delete detector findings. Dry-run unless --execute is given.
     Clean {
@@ -120,6 +123,33 @@ enum Command {
         no_docker: bool,
         /// Drift verification mode for snapshots: `metadata` (fast: path, size, mtime, file ID) or `content` (full SHA-256 byte hash).
         #[arg(long, conflicts_with = "from_plan")]
+        verify: Option<String>,
+        /// Include lock-verified idle uv & Gradle caches as removable Caution findings (pair with `--only caution`).
+        #[arg(long, conflicts_with = "from_plan")]
+        include_caches: bool,
+    },
+    /// Fast-delete explicit file or directory paths using sweep's parallel engine. Dry-run unless --execute is given.
+    Rm {
+        /// Paths to delete (files or directories).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Actually delete. Without it: preview only.
+        #[arg(long)]
+        execute: bool,
+        /// Delete permanently via sweep's parallel fast-delete engine (default: Recycle Bin/Trash).
+        #[arg(long)]
+        permanent: bool,
+        /// Skip the confirmation prompt (required together with --json --execute).
+        #[arg(long)]
+        yes: bool,
+        /// Machine-readable receipt.
+        #[arg(long)]
+        json: bool,
+        /// Report stages and progress to stderr (also with --json).
+        #[arg(long)]
+        progress: bool,
+        /// Drift verification mode for snapshots: `metadata` (fast default) or `content` (full SHA-256).
+        #[arg(long)]
         verify: Option<String>,
     },
     /// Inspect or explicitly empty the Recycle Bin on selected drives.
@@ -196,7 +226,7 @@ fn run() -> Result<i32> {
             };
             let report = scanner::scan_dir(&path, &opts, None)
                 .with_context(|| format!("cannot review {}", path.display()))?;
-            let ctx = build_ctx(&[path], true)?;
+            let ctx = build_ctx(&[path], true, false)?;
             let project_ids = [
                 "cargo",
                 "pycache",
@@ -265,8 +295,9 @@ fn run() -> Result<i32> {
             json,
             roots,
             no_docker,
+            include_caches,
         } => {
-            let ctx = build_ctx(&roots, no_docker)?;
+            let ctx = build_ctx(&roots, no_docker, include_caches)?;
             let findings = detectors::scan_all(&ctx);
             let recommendations = recommendations(&findings);
             if json {
@@ -307,6 +338,7 @@ fn run() -> Result<i32> {
             roots,
             no_docker,
             verify,
+            include_caches,
         } => {
             let include = Safety::parse_level(&only)
                 .with_context(|| format!("--only must be safe, caution or all (got {only})"))?;
@@ -341,7 +373,7 @@ fn run() -> Result<i32> {
                 (saved.plan, Some(saved.plan_id))
             } else {
                 validate_ids(&id)?;
-                let ctx = build_ctx(&roots, no_docker)?;
+                let ctx = build_ctx(&roots, no_docker, include_caches)?;
                 let discovery_started = std::time::Instant::now();
                 let findings = cleanup_stage("Discovering", progress || !json, |_| {
                     detectors::scan_selected(&ctx, &id)
@@ -441,6 +473,23 @@ fn run() -> Result<i32> {
             eprintln!("Elapsed: {:.1}s", started.elapsed().as_secs_f64());
             Ok(if receipt.errors.is_empty() { 0 } else { 2 })
         }
+        Command::Rm {
+            paths,
+            execute,
+            permanent,
+            yes,
+            json,
+            progress,
+            verify,
+        } => run_rm(
+            &paths,
+            execute,
+            permanent,
+            yes,
+            json,
+            progress,
+            verify.as_deref(),
+        ),
         Command::Bin {
             drive,
             execute,
@@ -492,6 +541,99 @@ fn cleanup_stage<T>(
         );
         Ok(result)
     })
+}
+
+fn run_rm(
+    paths: &[PathBuf],
+    execute: bool,
+    permanent: bool,
+    yes: bool,
+    json: bool,
+    progress: bool,
+    verify: Option<&str>,
+) -> Result<i32> {
+    let snapshot_mode = match verify.unwrap_or("metadata") {
+        "metadata" => sweep_core::snapshot::SnapshotMode::Metadata,
+        "content" => sweep_core::snapshot::SnapshotMode::Content,
+        other => bail!("--verify must be metadata or content (got {other})"),
+    };
+    if json && execute && !yes {
+        bail!("refusing --execute --json without --yes: agents must opt in explicitly");
+    }
+    let opts = CleanOptions {
+        execute,
+        to_trash: !permanent,
+        include: sweep_core::model::IncludeLevel::Caution,
+        force_danger: false,
+    };
+    let total_started = std::time::Instant::now();
+    let planning_started = std::time::Instant::now();
+    let plan = if execute {
+        cleanup_stage("Fingerprinting preview", progress || !json, |counters| {
+            cleaner::plan_paths(paths, &opts, Some(snapshot_mode), Some(counters))
+        })?
+    } else {
+        cleanup_stage("Planning preview", progress || !json, |_| {
+            cleaner::plan_paths(paths, &opts, None, None)
+        })?
+    };
+    let planning_seconds = planning_started.elapsed().as_secs_f64();
+    if json {
+        let execution_started = std::time::Instant::now();
+        let receipt = cleanup_stage(
+            if execute {
+                "Rechecking and deleting"
+            } else {
+                "Preview"
+            },
+            progress,
+            |counters| cleaner::execute_with_snapshot_progress(&plan, &opts, None, Some(counters)),
+        )?;
+        let mut output = serde_json::to_value(&receipt)?;
+        output["timings"] = serde_json::json!({
+            "planning_seconds": planning_seconds,
+            "execution_seconds": execution_started.elapsed().as_secs_f64(),
+            "total_seconds": total_started.elapsed().as_secs_f64(),
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(if receipt.errors.is_empty() { 0 } else { 2 });
+    }
+    let dry = CleanOptions {
+        execute: false,
+        ..opts
+    };
+    let preview = cleaner::execute(&plan, &dry);
+    print_receipt_human(&preview, &dry);
+    if !execute || preview.removed.is_empty() {
+        return Ok(0);
+    }
+    if !yes && !confirm_human()? {
+        println!("Aborted. Nothing deleted.");
+        return Ok(0);
+    }
+    let started = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<cleaner::CleanProgress>(64);
+    let printer = std::thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            eprintln!(
+                "  [{:>3}/{}] {:>10}  {}{}",
+                ev.done,
+                ev.total,
+                format_bytes(ev.bytes),
+                if ev.ok { "" } else { "FAILED  " },
+                ev.label
+            );
+        }
+    });
+    let receipt = cleanup_stage("Rechecking and deleting", true, |counters| {
+        cleaner::execute_with_snapshot_progress(&plan, &opts, Some(tx), Some(counters))
+    })?;
+    printer
+        .join()
+        .map_err(|_| anyhow::anyhow!("cleanup progress thread panicked"))?;
+    print_receipt_human(&receipt, &opts);
+    eprintln!("Elapsed: {:.2}s", started.elapsed().as_secs_f64());
+    Ok(if receipt.errors.is_empty() { 0 } else { 2 })
 }
 
 fn parse_drive(value: &str) -> Result<char, String> {
@@ -623,7 +765,7 @@ fn validate_ids(ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn build_ctx(roots: &[PathBuf], no_docker: bool) -> Result<Ctx> {
+fn build_ctx(roots: &[PathBuf], no_docker: bool, include_managed_caches: bool) -> Result<Ctx> {
     let mut ctx = Ctx::from_env();
     if !roots.is_empty() {
         // --roots REPLACES the default (current directory); invalid entries
@@ -641,6 +783,7 @@ fn build_ctx(roots: &[PathBuf], no_docker: bool) -> Result<Ctx> {
     if no_docker {
         ctx.docker_enabled = false;
     }
+    ctx.include_managed_caches = include_managed_caches;
     Ok(ctx)
 }
 

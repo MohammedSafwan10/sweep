@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.0 — 2026-12-17
+
+- **Parallel Windows NTFS Fast-Delete (`POSIX_SEMANTICS`):** Permanent directory and file deletion on Windows 10/11 now uses `FileDispositionInfoEx` (`FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`) across parallel rayon workers, deleting read-only files in a single syscall with immediate directory-entry unlinking, zero-syscall `WIN32_FIND_DATAW` entry metadata, proper Windows directory-symlink handling, and automatic per-tree fallback on non-NTFS volumes.
+- **New `sweep rm <PATH>...` fast-delete command:** Delete arbitrary huge directories (like old `node_modules` or build archives) using `sweep`'s parallel fast-delete engine while keeping dry-run by default, confirmation prompts, snapshot drift verification, and strict protected-path guardrails (refusing drive roots, OS directories like `C:\Windows`/`System32`/`Program Files`, the user's home directory, and top-level personal/AppData folders).
+- **Auto-clean idle `uv` & `Gradle` caches (`--include-caches`):** `sweep clean --include-caches --only caution` unlocks lock-verified idle `uv` caches and `Gradle` caches (older wrapper dists, older version caches, `modules-2`, and the newest Gradle version's regenerable `transforms/` directory) as removable `Caution` findings, re-verifying locks immediately before deletion and failing closed if a `uv` or Gradle daemon holds a lock.
+- **Faster zero-syscall snapshot inventory:** Snapshot traversal on Windows reuses `DirEntry::metadata()` directly and pushes leaf files inline without per-file heap allocations or rayon task dispatch.
+
 ## v0.5.2 — 2026-12-03
 
 - **Blazing-fast metadata snapshots by default (`--verify metadata`):** Saved plans (`--save-plan`) and executions (`--execute`) now default to parallel metadata fingerprinting (`relative path`, `entry type`, `size`, `mtime`/`ctime`, `readonly`, and `volume + file index/inode`) without reading gigabytes of cache file contents — cutting 70+ GiB plan/recheck times from minutes to seconds while still catching added, removed, renamed, resized, modified, or replaced entries and refusing links/reparse points.

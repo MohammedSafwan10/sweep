@@ -69,6 +69,202 @@ pub fn plan_with_mode_and_progress(
     plan_inner(findings, opts, Some(mode), progress)
 }
 
+/// Plan explicit user-specified paths for `sweep rm`.
+/// Applies strict protected-path guardrails (OS directories, drive roots,
+/// user home and standard profile folders), ancestor link validation, and
+/// optional snapshot capture before handing off to [`plan_inner`].
+pub fn plan_paths(
+    paths: &[PathBuf],
+    opts: &CleanOptions,
+    snapshot_mode: Option<crate::snapshot::SnapshotMode>,
+    progress: Option<&crate::snapshot::SnapshotProgress>,
+) -> CleanPlan {
+    let mut findings = Vec::with_capacity(paths.len());
+    let mut early_skips = Vec::new();
+    for path in paths {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+        if let Some(reason) = is_protected_rm_path(path) {
+            early_skips.push(PlannedItem {
+                finding: Finding {
+                    detector_id: "rm".to_string(),
+                    label,
+                    bytes: 0,
+                    safety: crate::model::Safety::Caution,
+                    detail: "Explicit path passed to `sweep rm`.".to_string(),
+                    action: CleanAction::RemovePath { path: path.clone() },
+                },
+                snapshot: None,
+                disposition: Disposition::Skipped { reason },
+            });
+            continue;
+        }
+        let bytes = if snapshot_mode.is_some() {
+            // `plan_inner` populates `finding.bytes` from the snapshot; avoid a duplicate full walk.
+            0
+        } else {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() => meta.len(),
+                Ok(meta)
+                    if meta.is_dir() && !crate::scanner::metadata_is_link_or_reparse(&meta) =>
+                {
+                    crate::scanner::size_of_dir(path).0
+                }
+                _ => 0,
+            }
+        };
+        findings.push(Finding {
+            detector_id: "rm".to_string(),
+            label,
+            bytes,
+            safety: crate::model::Safety::Caution,
+            detail: "Explicit path passed to `sweep rm`.".to_string(),
+            action: CleanAction::RemovePath { path: path.clone() },
+        });
+    }
+    let mut planned = plan_inner(&findings, opts, snapshot_mode, progress);
+    planned.items.extend(early_skips);
+    planned
+}
+
+/// Guardrail for `sweep rm`: refuses roots, `..`, OS critical directories,
+/// the user's home directory itself, and top-level user profile folders
+/// (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`,
+/// `AppData`, `AppData\Local`, `AppData\Roaming`).
+pub fn is_protected_rm_path(path: &Path) -> Option<String> {
+    if let Some(reason) = refusal_reason(path) {
+        return Some(reason);
+    }
+    if let Err(reason) = validate_ancestors(path) {
+        return Some(reason);
+    }
+    let canon = match std::fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => return None, // Let plan_inner report NotFound / stat error cleanly.
+    };
+    let display = crate::scanner::display_path(&canon);
+
+    // Check OS critical directories.
+    #[cfg(windows)]
+    {
+        let norm = display.to_string_lossy().replace('/', "\\");
+        let trimmed = norm.trim_end_matches('\\');
+        // Drive root (e.g. "C:")
+        if trimmed.len() <= 2 {
+            return Some(format!(
+                "refused: protected filesystem root: {}",
+                display.display()
+            ));
+        }
+        if let Some(rest) = trimmed.get(2..) {
+            let protected_roots = [
+                "\\windows",
+                "\\windows\\system32",
+                "\\windows\\syswow64",
+                "\\program files",
+                "\\program files (x86)",
+                "\\programdata",
+                "\\users",
+                "\\system volume information",
+                "\\$recycle.bin",
+            ];
+            let lower = rest.to_ascii_lowercase();
+            if protected_roots.iter().any(|p| lower == *p) {
+                return Some(format!(
+                    "refused: protected system directory: {}",
+                    display.display()
+                ));
+            }
+        }
+        if let Some(sysroot) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
+            if let Ok(sr) = std::fs::canonicalize(sysroot) {
+                if canon == sr {
+                    return Some(format!(
+                        "refused: protected system directory: {}",
+                        display.display()
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let protected_roots = [
+            "/",
+            "/etc",
+            "/usr",
+            "/usr/bin",
+            "/usr/lib",
+            "/usr/local",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/var",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/Users",
+            "/home",
+        ];
+        let s = display.to_string_lossy();
+        let trimmed = if s == "/" {
+            "/"
+        } else {
+            s.trim_end_matches('/')
+        };
+        if protected_roots.iter().any(|p| trimmed == *p) {
+            return Some(format!(
+                "refused: protected system directory: {}",
+                display.display()
+            ));
+        }
+    }
+
+    // Protect user home directory and its top-level personal/AppData folders.
+    if let Some(base) = directories::BaseDirs::new() {
+        let home = base.home_dir();
+        let mut protected_home = vec![
+            home.to_path_buf(),
+            home.join("Desktop"),
+            home.join("Documents"),
+            home.join("Downloads"),
+            home.join("Pictures"),
+            home.join("Videos"),
+            home.join("Music"),
+            home.join("AppData"),
+            home.join("AppData").join("Local"),
+            home.join("AppData").join("Roaming"),
+        ];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            protected_home.push(PathBuf::from(local));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            protected_home.push(PathBuf::from(roaming));
+        }
+        for p in protected_home {
+            if let Ok(cp) = std::fs::canonicalize(&p) {
+                if canon == cp {
+                    return Some(format!(
+                        "refused: protected user directory: {}",
+                        display.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn plan_inner(
     findings: &[Finding],
     opts: &CleanOptions,
@@ -140,7 +336,7 @@ fn plan_inner(
                         items.push(skip(finding, &format!("cannot stat path: {e}")));
                         continue;
                     }
-                    Ok(meta) if meta.file_type().is_symlink() => {
+                    Ok(meta) if crate::scanner::metadata_is_link_or_reparse(&meta) => {
                         items.push(skip(finding, "refused: path is a symbolic link"));
                         continue;
                     }
@@ -440,6 +636,26 @@ pub fn execute_with_snapshot_progress(
             ));
             continue;
         }
+        if item.finding.detector_id == "uv-cache"
+            && path.exists()
+            && crate::detectors::uv_cache::cache_in_use(&path) != Some(false)
+        {
+            receipt.errors.push(format!(
+                "{}: uv cache lock is held; refusing deletion",
+                path.display()
+            ));
+            continue;
+        }
+        if item.finding.detector_id == "gradle"
+            && path.exists()
+            && crate::detectors::gradle::cache_in_use(&path) != Some(false)
+        {
+            receipt.errors.push(format!(
+                "{}: Gradle cache lock is held by an active daemon; refusing deletion",
+                path.display()
+            ));
+            continue;
+        }
         // Re-validate type at delete time (a swapped symlink must never be
         // deleted through). Sizing is deliberately NOT done here: it runs
         // inside the phase-2 job so it overlaps with other jobs' deletes
@@ -461,7 +677,7 @@ pub fn execute_with_snapshot_progress(
                 ));
                 continue;
             }
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if crate::scanner::metadata_is_link_or_reparse(&meta) => {
                 receipt.errors.push(format!(
                     "{} ({}): refused: became a symbolic link after planning",
                     item.finding.label,
@@ -533,6 +749,10 @@ pub fn execute_with_snapshot_progress(
                     || (job.detector_id == "temp" && !crate::detectors::temp::is_stale(&job.path))
                     || (job.detector_id == "agent-artifacts"
                         && !crate::detectors::agent::is_quiet(&job.path))
+                    || (job.detector_id == "uv-cache"
+                        && crate::detectors::uv_cache::cache_in_use(&job.path) != Some(false))
+                    || (job.detector_id == "gradle"
+                        && crate::detectors::gradle::cache_in_use(&job.path) != Some(false))
                 {
                     return Err("detector safety conditions changed since preview".to_string());
                 }
@@ -668,6 +888,12 @@ fn delete_path(path: &Path, is_dir: bool, to_trash: bool) -> Result<(), String> 
         // Handles Windows long paths and read-only trees.
         return remove_dir_all::remove_dir_all(path).map_err(|e| e.to_string());
     }
+    #[cfg(windows)]
+    {
+        if fast_unlink_windows(path, false).is_ok() {
+            return Ok(());
+        }
+    }
     // remove_file fails on read-only files (git objects, caches);
     // clear the flag first — the trash path above doesn't need this.
     if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -698,6 +924,14 @@ fn delete_path(path: &Path, is_dir: bool, to_trash: bool) -> Result<(), String> 
 /// - Read-only attributes are cleared before unlinking (same behaviour
 ///   the old remove_dir_all path provided).
 fn delete_tree(root: &Path) -> (u64, Vec<String>) {
+    let posix_supported = std::sync::atomic::AtomicBool::new(true);
+    delete_tree_inner(root, &posix_supported)
+}
+
+fn delete_tree_inner(
+    root: &Path,
+    posix_supported: &std::sync::atomic::AtomicBool,
+) -> (u64, Vec<String>) {
     use rayon::prelude::*;
     let mut bytes = 0u64;
     let mut errors = Vec::new();
@@ -705,7 +939,7 @@ fn delete_tree(root: &Path) -> (u64, Vec<String>) {
         Ok(entries) => entries,
         Err(e) => return (0, vec![format!("cannot list {}: {e}", root.display())]),
     };
-    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut files: Vec<(PathBuf, u64, bool)> = Vec::new();
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let entry = match entry {
@@ -716,7 +950,13 @@ fn delete_tree(root: &Path) -> (u64, Vec<String>) {
             }
         };
         let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
+        // On Windows, `DirEntry::metadata()` reads `WIN32_FIND_DATAW` directly
+        // without following symlinks and with zero extra kernel syscalls.
+        #[cfg(windows)]
+        let meta_res = entry.metadata();
+        #[cfg(not(windows))]
+        let meta_res = std::fs::symlink_metadata(&path);
+        let meta = match meta_res {
             Ok(meta) => meta,
             Err(e) => {
                 errors.push(format!("{}: {e}", path.display()));
@@ -725,33 +965,33 @@ fn delete_tree(root: &Path) -> (u64, Vec<String>) {
         };
         if meta.file_type().is_symlink() || crate::scanner::metadata_is_link_or_reparse(&meta) {
             // Remove the link itself; never descend into the target.
-            let result = if meta.is_dir() {
-                std::fs::remove_dir(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
+            // On Windows, `symlink_metadata().is_dir()` is false for directory
+            // symlinks (`mklink /D`); check `FILE_ATTRIBUTE_DIRECTORY` instead.
+            let result = unlink_reparse_or_link(&path, &meta, posix_supported);
             if let Err(e) = result {
                 errors.push(format!("{}: {e}", path.display()));
             }
         } else if meta.is_dir() {
             subdirs.push(path);
         } else if meta.is_file() {
-            files.push((path, meta.len()));
+            files.push((path, meta.len(), meta.permissions().readonly()));
         } else if let Err(e) = std::fs::remove_file(&path) {
             // Unknown types (sockets, devices): best-effort unlink.
             errors.push(format!("{}: {e}", path.display()));
         }
     }
     // Wide leaf dirs unlink in parallel; narrow ones stay serial to avoid
-    // task overhead. Threshold chosen from cache-dir shapes (hundreds of
-    // files per leaf on average).
-    let file_results: Vec<Result<u64, String>> = if files.len() >= 32 {
+    // task overhead. Threshold tuned for node_modules/cache leaf dirs.
+    let file_results: Vec<Result<u64, String>> = if files.len() >= 16 {
         files
             .par_iter()
-            .map(|(p, len)| unlink_file(p, *len))
+            .map(|(p, len, ro)| unlink_file(p, *len, *ro, posix_supported))
             .collect()
     } else {
-        files.iter().map(|(p, len)| unlink_file(p, *len)).collect()
+        files
+            .iter()
+            .map(|(p, len, ro)| unlink_file(p, *len, *ro, posix_supported))
+            .collect()
     };
     for result in file_results {
         match result {
@@ -759,37 +999,172 @@ fn delete_tree(root: &Path) -> (u64, Vec<String>) {
             Err(e) => errors.push(e),
         }
     }
-    let sub_results: Vec<(u64, Vec<String>)> =
-        subdirs.par_iter().map(|dir| delete_tree(dir)).collect();
+    let sub_results: Vec<(u64, Vec<String>)> = subdirs
+        .par_iter()
+        .map(|dir| delete_tree_inner(dir, posix_supported))
+        .collect();
     for (sub_bytes, mut sub_errors) in sub_results {
         bytes += sub_bytes;
         errors.append(&mut sub_errors);
     }
-    if let Ok(meta) = std::fs::symlink_metadata(root) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            make_writable(&mut perms);
-            let _ = std::fs::set_permissions(root, perms);
-        }
-    }
-    if let Err(e) = std::fs::remove_dir(root) {
+    if let Err(e) = remove_empty_dir(root, posix_supported) {
         errors.push(format!("cannot remove {}: {e}", root.display()));
     }
     (bytes, errors)
 }
 
-/// Unlink one file, clearing read-only first. Returns bytes on success.
-fn unlink_file(path: &Path, len: u64) -> Result<u64, String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
+fn unlink_reparse_or_link(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    posix_supported: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        let is_dir_link = (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if posix_supported.load(std::sync::atomic::Ordering::Relaxed) {
+            match fast_unlink_windows(path, is_dir_link) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_posix_unsupported(&e) => {
+                    posix_supported.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
+        }
+        if is_dir_link {
+            std::fs::remove_dir(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = posix_supported;
+        if meta.is_dir() {
+            std::fs::remove_dir(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    }
+}
+
+/// Remove an empty directory, using Windows POSIX-semantics disposition when
+/// available (ignores read-only in a single syscall) with portable fallback.
+fn remove_empty_dir(
+    dir: &Path,
+    posix_supported: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if posix_supported.load(std::sync::atomic::Ordering::Relaxed) {
+            match fast_unlink_windows(dir, true) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_posix_unsupported(&e) => {
+                    posix_supported.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = posix_supported;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
         let mut perms = meta.permissions();
         if perms.readonly() {
             make_writable(&mut perms);
-            let _ = std::fs::set_permissions(path, perms);
+            let _ = std::fs::set_permissions(dir, perms);
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Unlink one file, using Windows 10/11 POSIX-semantics disposition (single
+/// syscall, ignores read-only attribute, unlinks entry immediately on close)
+/// with portable fallback for filesystems that do not support FileDispositionInfoEx.
+fn unlink_file(
+    path: &Path,
+    len: u64,
+    is_readonly: bool,
+    posix_supported: &std::sync::atomic::AtomicBool,
+) -> Result<u64, String> {
+    #[cfg(windows)]
+    {
+        if posix_supported.load(std::sync::atomic::Ordering::Relaxed) {
+            match fast_unlink_windows(path, false) {
+                Ok(()) => return Ok(len),
+                Err(e) if is_posix_unsupported(&e) => {
+                    posix_supported.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = posix_supported;
+    if is_readonly {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                make_writable(&mut perms);
+                let _ = std::fs::set_permissions(path, perms);
+            }
         }
     }
     std::fs::remove_file(path)
         .map(|()| len)
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(windows)]
+fn is_posix_unsupported(err: &std::io::Error) -> bool {
+    // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87)
+    matches!(err.raw_os_error(), Some(1 | 50 | 87))
+}
+
+/// Fast NTFS unlink using `FileDispositionInfoEx` with POSIX semantics and
+/// `IGNORE_READONLY_ATTRIBUTE`. Opens with `FILE_FLAG_OPEN_REPARSE_POINT` so
+/// links/junctions are never followed.
+#[cfg(windows)]
+fn fast_unlink_windows(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if is_dir {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(flags)
+        .open(path)?;
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: `file` keeps the handle live; `info` has exact size of FILE_DISPOSITION_INFO_EX.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&info as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Add owner-write without clobbering other bits. (`set_readonly(false)`

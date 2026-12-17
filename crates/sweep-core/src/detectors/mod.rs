@@ -56,6 +56,9 @@ pub struct Ctx {
     /// Roots walked to find project artifact dirs (target/, build/, ...).
     pub project_roots: Vec<PathBuf>,
     pub docker_enabled: bool,
+    /// When true (`--include-caches`), lock-verified idle managed caches
+    /// (`uv`, `gradle`) emit removable Caution findings instead of Manual.
+    pub include_managed_caches: bool,
 }
 
 impl Ctx {
@@ -170,6 +173,7 @@ impl Ctx {
             docker_data_files,
             project_roots,
             docker_enabled: true,
+            include_managed_caches: false,
         }
     }
 
@@ -234,6 +238,7 @@ impl Ctx {
             docker_data_files: vec![local.join("Docker").join("docker_data.vhdx")],
             project_roots: vec![root.join("projects")],
             docker_enabled: true,
+            include_managed_caches: false,
         }
     }
 }

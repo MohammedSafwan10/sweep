@@ -283,3 +283,139 @@ fn review_reports_unclassified_paths_without_cleanup_actions() {
     assert!(!paths.iter().any(|path| path.ends_with("build")));
     assert!(project.join("recordings/keep").exists());
 }
+
+#[test]
+fn rm_dry_run_and_permanent_fast_delete_work_and_refuse_protected_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("huge-build");
+    fs::create_dir_all(target.join("nested")).unwrap();
+    let ro_file = target.join("nested").join("readonly.bin");
+    fs::write(&ro_file, vec![7u8; 4096]).unwrap();
+    let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_file, perms).unwrap();
+
+    // --json --execute without --yes must fail.
+    sweep()
+        .args(["rm", &target.display().to_string(), "--json", "--execute"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("without --yes"));
+
+    // Dry-run reports size and leaves target intact.
+    let dry_out = sweep()
+        .args(["rm", &target.display().to_string(), "--permanent", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let dry: Value = serde_json::from_slice(&dry_out).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["freed_bytes"], 4096);
+    assert!(target.exists());
+
+    // Permanent execute deletes readonly nested tree cleanly.
+    let exec_out = sweep()
+        .args([
+            "rm",
+            &target.display().to_string(),
+            "--permanent",
+            "--execute",
+            "--yes",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let exec: Value = serde_json::from_slice(&exec_out).unwrap();
+    assert_eq!(exec["dry_run"], false);
+    assert_eq!(exec["freed_bytes"], 4096);
+    assert!(exec["errors"].as_array().unwrap().is_empty());
+    assert!(!target.exists());
+
+    // Protected paths (e.g. filesystem root) must be skipped/refused.
+    let root_arg = if cfg!(windows) { r"C:\" } else { "/" };
+    let prot_out = sweep()
+        .args(["rm", root_arg, "--permanent", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let prot: Value = serde_json::from_slice(&prot_out).unwrap();
+    assert!(prot["removed"].as_array().unwrap().is_empty());
+    assert!(!prot["skipped"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn clean_include_caches_cleans_idle_uv_and_gradle_caches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uv_cache = tmp.path().join("uv-cache");
+    let gradle_home = tmp.path().join("gradle-home");
+    let gradle_old = gradle_home.join("caches/8.10");
+    let gradle_new_transforms = gradle_home.join("caches/9.6.0/transforms");
+    fs::create_dir_all(&uv_cache).unwrap();
+    fs::create_dir_all(&gradle_old).unwrap();
+    fs::create_dir_all(&gradle_new_transforms).unwrap();
+    fs::write(uv_cache.join("wheel.bin"), vec![1u8; 2048]).unwrap();
+    fs::write(gradle_old.join("old.jar"), vec![2u8; 1024]).unwrap();
+    fs::write(gradle_new_transforms.join("t.bin"), vec![3u8; 3072]).unwrap();
+
+    // Without --include-caches, uv and gradle remain Manual (skipped).
+    let default_out = isolated(tmp.path())
+        .env("UV_CACHE_DIR", &uv_cache)
+        .env("GRADLE_USER_HOME", &gradle_home)
+        .args([
+            "clean",
+            "--only",
+            "caution",
+            "--id",
+            "uv-cache",
+            "--id",
+            "gradle",
+            "--no-docker",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let def_val: Value = serde_json::from_slice(&default_out).unwrap();
+    assert!(def_val["removed"].as_array().unwrap().is_empty());
+
+    // With --include-caches --only caution --permanent --execute --yes, all 3 idle caches are removed.
+    let exec_out = isolated(tmp.path())
+        .env("UV_CACHE_DIR", &uv_cache)
+        .env("GRADLE_USER_HOME", &gradle_home)
+        .args([
+            "clean",
+            "--include-caches",
+            "--only",
+            "caution",
+            "--id",
+            "uv-cache",
+            "--id",
+            "gradle",
+            "--no-docker",
+            "--permanent",
+            "--execute",
+            "--yes",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let exec_val: Value = serde_json::from_slice(&exec_out).unwrap();
+    assert_eq!(exec_val["dry_run"], false);
+    assert!(exec_val["errors"].as_array().unwrap().is_empty());
+    assert_eq!(exec_val["freed_bytes"], 2048 + 1024 + 3072);
+    assert!(!uv_cache.exists());
+    assert!(!gradle_old.exists());
+    assert!(!gradle_new_transforms.exists());
+}

@@ -185,49 +185,72 @@ fn inventory(root: &Path) -> io::Result<Vec<Entry>> {
 }
 
 fn inventory_in_pool(root: &Path, pool: &rayon::ThreadPool) -> io::Result<Vec<Entry>> {
-    fn walk(path: PathBuf) -> io::Result<Vec<Entry>> {
-        let metadata = fs::symlink_metadata(&path)?;
-        if crate::scanner::metadata_is_link_or_reparse(&metadata) {
-            return Err(io::Error::other(
-                "snapshot refuses links and reparse points",
-            ));
+    fn walk_dir(path: PathBuf) -> io::Result<Vec<Entry>> {
+        let file = open_no_follow(&path, OpenKind::Directory)?;
+        let opened = file.metadata()?;
+        if !opened.is_dir() || crate::scanner::metadata_is_link_or_reparse(&opened) {
+            return Err(io::Error::other("directory changed while taking snapshot"));
         }
-        if metadata.is_dir() {
-            let file = open_no_follow(&path, OpenKind::Directory)?;
-            let opened = file.metadata()?;
-            if !opened.is_dir()
-                || crate::scanner::metadata_is_link_or_reparse(&opened)
-                || metadata_digest(&opened)? != metadata_digest(&metadata)?
-            {
-                return Err(io::Error::other("directory changed while taking snapshot"));
+        let dir_id = identity(&file)?;
+        let mut out = vec![Entry {
+            path: path.clone(),
+            metadata: opened,
+            directory_identity: Some(dir_id),
+        }];
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            let child_path = entry.path();
+            // On Windows, `DirEntry::metadata()` uses `WIN32_FIND_DATAW` directly
+            // with zero extra syscalls and does not follow symlinks.
+            #[cfg(windows)]
+            let child_meta = entry.metadata()?;
+            #[cfg(not(windows))]
+            let child_meta = fs::symlink_metadata(&child_path)?;
+            if crate::scanner::metadata_is_link_or_reparse(&child_meta) {
+                return Err(io::Error::other(
+                    "snapshot refuses links and reparse points",
+                ));
             }
-            let dir_id = identity(&file)?;
-            let children: Vec<PathBuf> = fs::read_dir(&path)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<io::Result<Vec<_>>>()?;
-            let mut out = vec![Entry {
-                path,
-                metadata,
-                directory_identity: Some(dir_id),
-            }];
+            if child_meta.is_dir() {
+                subdirs.push(child_path);
+            } else if child_meta.is_file() {
+                out.push(Entry {
+                    path: child_path,
+                    metadata: child_meta,
+                    directory_identity: None,
+                });
+            } else {
+                return Err(io::Error::other("snapshot refuses special files"));
+            }
+        }
+        if !subdirs.is_empty() {
             let sub_results: Vec<io::Result<Vec<Entry>>> =
-                children.into_par_iter().map(walk).collect();
+                subdirs.into_par_iter().map(walk_dir).collect();
             for res in sub_results {
                 out.extend(res?);
             }
-            Ok(out)
-        } else if metadata.is_file() {
-            Ok(vec![Entry {
-                path,
-                metadata,
-                directory_identity: None,
-            }])
-        } else {
-            Err(io::Error::other("snapshot refuses special files"))
         }
+        Ok(out)
     }
 
-    let mut entries = pool.install(|| walk(root.to_path_buf()))?;
+    let root_meta = fs::symlink_metadata(root)?;
+    if crate::scanner::metadata_is_link_or_reparse(&root_meta) {
+        return Err(io::Error::other(
+            "snapshot refuses links and reparse points",
+        ));
+    }
+    let mut entries = if root_meta.is_dir() {
+        pool.install(|| walk_dir(root.to_path_buf()))?
+    } else if root_meta.is_file() {
+        vec![Entry {
+            path: root.to_path_buf(),
+            metadata: root_meta,
+            directory_identity: None,
+        }]
+    } else {
+        return Err(io::Error::other("snapshot refuses special files"));
+    };
     // Deterministic sorted path order so worker count never changes the digest.
     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
@@ -473,9 +496,8 @@ mod tests {
                 .num_threads(workers)
                 .build()
                 .unwrap();
-            let snap =
-                capture_in_pool_with_mode(root.path(), SnapshotMode::Metadata, None, &pool)
-                    .unwrap();
+            let snap = capture_in_pool_with_mode(root.path(), SnapshotMode::Metadata, None, &pool)
+                .unwrap();
             assert_eq!(snap.mode, SnapshotMode::Metadata);
             assert_eq!((snap.entries, snap.bytes), (3, 5));
             if let Some(prev) = &expected {
