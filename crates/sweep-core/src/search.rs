@@ -591,6 +591,10 @@ pub struct DupeReport {
     pub groups: Vec<DupeGroup>,
 }
 
+type PartialKey = (u64, [u8; 32]);
+type FileId = (u64, u64);
+type PartialEntry = (PartialKey, Option<FileId>, PathBuf);
+
 struct SizeShard {
     local: Vec<(u64, PathBuf)>,
     out: Arc<Mutex<Vec<(u64, PathBuf)>>>,
@@ -687,7 +691,7 @@ pub fn find_dupes(
 
     // Stage 2: partial hash (first 64 KiB + last 64 KiB) + file identity in parallel.
     let err_ref = &skipped_errors;
-    let partial_hashed: Vec<((u64, [u8; 32]), Option<(u64, u64)>, PathBuf)> = size_candidates
+    let partial_hashed: Vec<PartialEntry> = size_candidates
         .into_par_iter()
         .filter_map(|(sz, p)| match partial_sha256_and_id(&p, sz) {
             Ok((h, fid)) => Some(((sz, h), fid, p)),
@@ -699,8 +703,8 @@ pub fn find_dupes(
         .collect();
 
     // Collapse hardlinks sharing the same non-zero (volume, file_index) inside each bucket.
-    let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
-    let mut seen_ids: HashMap<(u64, [u8; 32]), HashSet<(u64, u64)>> = HashMap::new();
+    let mut by_partial: HashMap<PartialKey, Vec<PathBuf>> = HashMap::new();
+    let mut seen_ids: HashMap<PartialKey, HashSet<FileId>> = HashMap::new();
     for (key, fid, path) in partial_hashed {
         if let Some(id) = fid {
             if !seen_ids.entry(key).or_default().insert(id) {
@@ -837,7 +841,7 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-fn partial_sha256_and_id(path: &Path, len: u64) -> io::Result<([u8; 32], Option<(u64, u64)>)> {
+fn partial_sha256_and_id(path: &Path, len: u64) -> io::Result<([u8; 32], Option<FileId>)> {
     const SAMPLE: usize = 64 * 1024;
     let mut file = open_regular_no_follow(path)?;
     let fid = file_identity(&file);
