@@ -5,6 +5,7 @@
 //! directory instead of touching the real machine.
 
 pub mod agent;
+pub mod ai_caches;
 pub mod android;
 pub mod angular;
 pub mod browser;
@@ -52,6 +53,10 @@ pub struct Ctx {
     pub system_root: Option<PathBuf>,
     pub go_build_cache: PathBuf,
     pub go_mod_cache: PathBuf,
+    pub hf_hub_cache: PathBuf,
+    pub torch_cache: PathBuf,
+    pub whisper_cache: PathBuf,
+    pub ollama_models: PathBuf,
     pub docker_data_files: Vec<PathBuf>,
     /// Roots walked to find project artifact dirs (target/, build/, ...).
     pub project_roots: Vec<PathBuf>,
@@ -137,6 +142,15 @@ impl Ctx {
         });
         let go_mod_cache =
             var_path("GOMODCACHE").unwrap_or_else(|| go_path.join("pkg").join("mod"));
+        let hf_hub_cache = var_path("HF_HUB_CACHE")
+            .or_else(|| var_path("HUGGINGFACE_HUB_CACHE"))
+            .or_else(|| var_path("HF_HOME").map(|p| p.join("hub")))
+            .unwrap_or_else(|| xdg_or_home_cache(&home).join("huggingface").join("hub"));
+        let torch_cache =
+            var_path("TORCH_HOME").unwrap_or_else(|| xdg_or_home_cache(&home).join("torch"));
+        let whisper_cache = xdg_or_home_cache(&home).join("whisper");
+        let ollama_models =
+            var_path("OLLAMA_MODELS").unwrap_or_else(|| home.join(".ollama").join("models"));
         let docker_data_files = vec![
             local_app_data
                 .join("Docker")
@@ -170,6 +184,10 @@ impl Ctx {
             system_root,
             go_build_cache,
             go_mod_cache,
+            hf_hub_cache,
+            torch_cache,
+            whisper_cache,
+            ollama_models,
             docker_data_files,
             project_roots,
             docker_enabled: true,
@@ -235,6 +253,10 @@ impl Ctx {
             system_root: Some(root.join("Windows")),
             go_build_cache: local.join("go-build"),
             go_mod_cache: root.join("go").join("pkg").join("mod"),
+            hf_hub_cache: root.join(".cache").join("huggingface").join("hub"),
+            torch_cache: root.join(".cache").join("torch"),
+            whisper_cache: root.join(".cache").join("whisper"),
+            ollama_models: root.join(".ollama").join("models"),
             docker_data_files: vec![local.join("Docker").join("docker_data.vhdx")],
             project_roots: vec![root.join("projects")],
             docker_enabled: true,
@@ -252,6 +274,14 @@ fn dirs_home() -> PathBuf {
         // (cargo_home, gradle_home, ...) into CWD-relative locations.
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn xdg_or_home_cache(home: &Path) -> PathBuf {
+    #[cfg(not(windows))]
+    if let Some(xdg) = var_path("XDG_CACHE_HOME").filter(|p| p.is_absolute()) {
+        return xdg;
+    }
+    home.join(".cache")
 }
 
 /// Non-empty env var as a path. Empty strings must not become `""` joins
@@ -319,6 +349,7 @@ pub fn all_detectors() -> Vec<Box<dyn Detector>> {
         Box::new(nextjs::NextJsDetector),
         Box::new(gocache::GoCacheDetector),
         Box::new(agent::AgentArtifactsDetector),
+        Box::new(ai_caches::AiCachesDetector),
         Box::new(browser::BrowserCacheDetector),
         Box::new(docker::DockerDetector),
         Box::new(temp::TempDetector),
@@ -355,6 +386,113 @@ pub fn scan_selected(ctx: &Ctx, ids: &[String]) -> Vec<Finding> {
             .then(a.label.cmp(&b.label))
     });
     out
+}
+
+/// Keep only findings whose `RemovePath` target has no entry modified more
+/// recently than `min_age` (fail-closed: unreadable paths or recent files
+/// exclude the finding). `Manual`/`RunCommand` findings are preserved as-is.
+pub fn filter_older_than(findings: Vec<Finding>, min_age: std::time::Duration) -> Vec<Finding> {
+    use rayon::prelude::*;
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(min_age) else {
+        return Vec::new();
+    };
+    findings
+        .into_par_iter()
+        .filter(|f| match &f.action {
+            CleanAction::RemovePath { path } => tree_older_than(path, cutoff),
+            _ => true,
+        })
+        .collect()
+}
+
+/// True iff `root` and every descendant (without following links/reparse points)
+/// has a modified timestamp strictly older than `cutoff`. Fails closed on errors
+/// and internal links/reparse points (matching snapshot safety).
+pub fn tree_older_than(root: &Path, cutoff: std::time::SystemTime) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if crate::scanner::metadata_is_link_or_reparse(&meta) {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    if mtime > cutoff {
+        return false;
+    }
+    if !meta.is_dir() {
+        return true;
+    }
+    // Canonicalize so Windows long paths (>260 chars) get the `\\?\` prefix.
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut stack = vec![canon];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let path = entry.path();
+            #[cfg(windows)]
+            let meta_res = entry.metadata();
+            #[cfg(not(windows))]
+            let meta_res = std::fs::symlink_metadata(&path);
+            let Ok(m) = meta_res else {
+                return false;
+            };
+            if crate::scanner::metadata_is_link_or_reparse(&m) {
+                return false;
+            }
+            let Ok(mt) = m.modified() else {
+                return false;
+            };
+            if mt > cutoff {
+                return false;
+            }
+            if m.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    true
+}
+
+/// Parse human duration strings like `30d`, `12h`, `45m`, `60s`, `2w`.
+pub fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
+    let s = s.trim();
+    if !s.is_ascii() || s.len() < 2 {
+        return Err(format!(
+            "invalid duration `{s}` (expected e.g. 30d, 12h, 45m)"
+        ));
+    }
+    let (num_str, unit) = s.split_at(s.len() - 1);
+    if !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid duration number in `{s}`"));
+    }
+    let n: u64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid duration number in `{s}`"))?;
+    if n == 0 {
+        return Err(format!("duration `{s}` must be greater than zero"));
+    }
+    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => {
+            return Err(format!(
+                "unknown duration unit `{unit}` in `{s}` (use s, m, h, d, w)"
+            ))
+        }
+    };
+    n.checked_mul(mult)
+        .map(std::time::Duration::from_secs)
+        .ok_or_else(|| format!("duration `{s}` overflows"))
 }
 
 /// Helper: a `RemovePath` finding for an existing dir, sized on the spot.

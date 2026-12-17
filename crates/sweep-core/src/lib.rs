@@ -5,6 +5,7 @@
 
 pub mod cleaner;
 pub mod detectors;
+pub mod diff;
 pub mod model;
 pub mod recycle;
 pub mod saved_plan;

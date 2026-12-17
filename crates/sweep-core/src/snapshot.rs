@@ -2,9 +2,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::hash::{Hash, Hasher};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +53,8 @@ struct Identity {
 
 struct Entry {
     path: PathBuf,
-    metadata: Metadata,
+    is_dir: bool,
+    meta_digest: [u8; 25],
     directory_identity: Option<Identity>,
 }
 
@@ -155,11 +154,11 @@ fn capture_in_pool_with_mode(
             .filter(|entry| entry.directory_identity.is_some())
             .try_for_each(|entry| {
                 let file = open_no_follow(&entry.path, OpenKind::Directory)?;
-                let metadata = file.metadata()?;
-                if !metadata.is_dir()
-                    || crate::scanner::metadata_is_link_or_reparse(&metadata)
-                    || metadata_digest(&metadata)? != metadata_digest(&entry.metadata)?
-                    || Some(identity(&file)?) != entry.directory_identity
+                let probe = probe_handle(&file)?;
+                if !probe.is_dir
+                    || probe.is_link_or_reparse
+                    || probe.meta_digest != entry.meta_digest
+                    || Some(probe.identity) != entry.directory_identity
                 {
                     return Err(io::Error::other("directory changed while taking snapshot"));
                 }
@@ -187,15 +186,15 @@ fn inventory(root: &Path) -> io::Result<Vec<Entry>> {
 fn inventory_in_pool(root: &Path, pool: &rayon::ThreadPool) -> io::Result<Vec<Entry>> {
     fn walk_dir(path: PathBuf) -> io::Result<Vec<Entry>> {
         let file = open_no_follow(&path, OpenKind::Directory)?;
-        let opened = file.metadata()?;
-        if !opened.is_dir() || crate::scanner::metadata_is_link_or_reparse(&opened) {
+        let probe = probe_handle(&file)?;
+        if !probe.is_dir || probe.is_link_or_reparse {
             return Err(io::Error::other("directory changed while taking snapshot"));
         }
-        let dir_id = identity(&file)?;
         let mut out = vec![Entry {
             path: path.clone(),
-            metadata: opened,
-            directory_identity: Some(dir_id),
+            is_dir: true,
+            meta_digest: probe.meta_digest,
+            directory_identity: Some(probe.identity),
         }];
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(&path)? {
@@ -217,7 +216,8 @@ fn inventory_in_pool(root: &Path, pool: &rayon::ThreadPool) -> io::Result<Vec<En
             } else if child_meta.is_file() {
                 out.push(Entry {
                     path: child_path,
-                    metadata: child_meta,
+                    is_dir: false,
+                    meta_digest: metadata_digest(&child_meta)?,
                     directory_identity: None,
                 });
             } else {
@@ -245,7 +245,8 @@ fn inventory_in_pool(root: &Path, pool: &rayon::ThreadPool) -> io::Result<Vec<En
     } else if root_meta.is_file() {
         vec![Entry {
             path: root.to_path_buf(),
-            metadata: root_meta,
+            is_dir: false,
+            meta_digest: metadata_digest(&root_meta)?,
             directory_identity: None,
         }]
     } else {
@@ -271,37 +272,29 @@ fn fingerprint(
         .as_encoded_bytes();
     digest.update((name.len() as u64).to_le_bytes());
     digest.update(name);
-    digest.update([u8::from(entry.metadata.is_dir())]);
-    let metadata = metadata_digest(&entry.metadata)?;
-    digest.update(&metadata);
+    digest.update([u8::from(entry.is_dir)]);
+    let metadata = entry.meta_digest;
+    digest.update(metadata);
     let (id, bytes) = if let Some(id) = entry.directory_identity {
         (id, 0)
     } else if mode == SnapshotMode::Metadata {
         let file = open_no_follow(&entry.path, OpenKind::FileMetadata)?;
-        let opened = file.metadata()?;
-        if !opened.is_file()
-            || crate::scanner::metadata_is_link_or_reparse(&opened)
-            || metadata_digest(&opened)? != metadata
-        {
+        let probe = probe_handle(&file)?;
+        if !probe.is_file || probe.is_link_or_reparse || probe.meta_digest != metadata {
             return Err(io::Error::other("file changed while taking snapshot"));
         }
-        let id = identity(&file)?;
-        let bytes = opened.len();
         if let Some(progress) = progress {
             progress.files.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+            progress.bytes.fetch_add(probe.len, Ordering::Relaxed);
         }
-        (id, bytes)
+        (probe.identity, probe.len)
     } else {
         let mut file = open_no_follow(&entry.path, OpenKind::FileContents)?;
-        let opened = file.metadata()?;
-        if !opened.is_file()
-            || crate::scanner::metadata_is_link_or_reparse(&opened)
-            || metadata_digest(&opened)? != metadata
-        {
+        let probe = probe_handle(&file)?;
+        if !probe.is_file || probe.is_link_or_reparse || probe.meta_digest != metadata {
             return Err(io::Error::other("file changed while taking snapshot"));
         }
-        let id = identity(&file)?;
+        let id = probe.identity;
         let mut content = Sha256::new();
         let mut buffer = [0_u8; 256 * 1024];
         let mut bytes = 0_u64;
@@ -318,16 +311,16 @@ fn fingerprint(
                 progress.bytes.fetch_add(count as u64, Ordering::Relaxed);
             }
         }
-        if bytes != opened.len() || metadata_digest(&file.metadata()?)? != metadata {
+        if bytes != probe.len || probe_handle(&file)?.meta_digest != metadata {
             return Err(io::Error::other("file changed while taking snapshot"));
         }
         // Handle metadata alone cannot detect an atomically replaced name.
         let after = open_no_follow(&entry.path, OpenKind::FileMetadata)?;
-        let after_meta = after.metadata()?;
-        if !after_meta.is_file()
-            || crate::scanner::metadata_is_link_or_reparse(&after_meta)
-            || metadata_digest(&after_meta)? != metadata
-            || identity(&after)? != id
+        let after_probe = probe_handle(&after)?;
+        if !after_probe.is_file
+            || after_probe.is_link_or_reparse
+            || after_probe.meta_digest != metadata
+            || after_probe.identity != id
         {
             return Err(io::Error::other("path changed while taking snapshot"));
         }
@@ -384,44 +377,105 @@ fn open_no_follow(path: &Path, kind: OpenKind) -> io::Result<File> {
     options.open(path)
 }
 
+struct HandleProbe {
+    is_dir: bool,
+    is_file: bool,
+    is_link_or_reparse: bool,
+    len: u64,
+    meta_digest: [u8; 25],
+    identity: Identity,
+}
+
+/// Single-syscall handle probe on Windows (`GetFileInformationByHandle` once
+/// instead of `file.metadata()` + `identity()` calling it twice).
 #[cfg(windows)]
-fn identity(file: &File) -> io::Result<Identity> {
+fn probe_handle(file: &File) -> io::Result<HandleProbe> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the borrowed File keeps this handle live; info is valid writable storage.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(Identity {
-        volume: u64::from(info.dwVolumeSerialNumber),
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    let attrs = info.dwFileAttributes;
+    let is_link_or_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    let is_dir = !is_link_or_reparse && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let is_file = !is_link_or_reparse && !is_dir;
+    let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    let readonly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    let modified = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+        | u64::from(info.ftLastWriteTime.dwLowDateTime);
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    Ok(HandleProbe {
+        is_dir,
+        is_file,
+        is_link_or_reparse,
+        len,
+        meta_digest: pack_metadata_digest(len, readonly, modified, created),
+        identity: Identity {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        },
     })
 }
 
 #[cfg(unix)]
-fn identity(file: &File) -> io::Result<Identity> {
+fn probe_handle(file: &File) -> io::Result<HandleProbe> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata()?;
-    Ok(Identity {
-        volume: metadata.dev(),
-        index: metadata.ino(),
+    let meta = file.metadata()?;
+    let is_link_or_reparse = crate::scanner::metadata_is_link_or_reparse(&meta);
+    Ok(HandleProbe {
+        is_dir: meta.is_dir(),
+        is_file: meta.is_file(),
+        is_link_or_reparse,
+        len: meta.len(),
+        meta_digest: metadata_digest(&meta)?,
+        identity: Identity {
+            volume: meta.dev(),
+            index: meta.ino(),
+        },
     })
 }
 
-fn metadata_digest(meta: &Metadata) -> io::Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(17);
-    data.extend_from_slice(&meta.len().to_le_bytes());
-    data.push(u8::from(meta.permissions().readonly()));
-    let mut time = DefaultHasher::new();
-    meta.modified()?.hash(&mut time);
-    if let Ok(created) = meta.created() {
-        created.hash(&mut time);
+fn pack_metadata_digest(len: u64, readonly: bool, modified: u64, created: u64) -> [u8; 25] {
+    let mut data = [0u8; 25];
+    data[0..8].copy_from_slice(&len.to_le_bytes());
+    data[8] = u8::from(readonly);
+    data[9..17].copy_from_slice(&modified.to_le_bytes());
+    data[17..25].copy_from_slice(&created.to_le_bytes());
+    data
+}
+
+#[cfg(windows)]
+fn metadata_digest(meta: &Metadata) -> io::Result<[u8; 25]> {
+    use std::os::windows::fs::MetadataExt;
+    Ok(pack_metadata_digest(
+        meta.len(),
+        meta.permissions().readonly(),
+        meta.last_write_time(),
+        meta.creation_time(),
+    ))
+}
+
+#[cfg(not(windows))]
+fn metadata_digest(meta: &Metadata) -> io::Result<[u8; 25]> {
+    fn unix_nanos(time: std::time::SystemTime) -> u64 {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0)
     }
-    data.extend_from_slice(&time.finish().to_le_bytes());
-    Ok(data)
+    let modified = unix_nanos(meta.modified()?);
+    let created = meta.created().map(unix_nanos).unwrap_or(0);
+    Ok(pack_metadata_digest(
+        meta.len(),
+        meta.permissions().readonly(),
+        modified,
+        created,
+    ))
 }
 
 #[cfg(test)]

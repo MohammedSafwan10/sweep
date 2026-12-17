@@ -82,6 +82,9 @@ enum Command {
         /// Include lock-verified idle uv & Gradle caches as removable Caution findings.
         #[arg(long)]
         include_caches: bool,
+        /// Only include RemovePath findings with no files modified more recently than DURATION (e.g. 30d, 7d, 24h).
+        #[arg(long, value_parser = detectors::parse_duration)]
+        older_than: Option<std::time::Duration>,
     },
     /// Delete detector findings. Dry-run unless --execute is given.
     Clean {
@@ -127,6 +130,9 @@ enum Command {
         /// Include lock-verified idle uv & Gradle caches as removable Caution findings (pair with `--only caution`).
         #[arg(long, conflicts_with = "from_plan")]
         include_caches: bool,
+        /// Only include RemovePath findings with no files modified more recently than DURATION (e.g. 30d, 7d, 24h).
+        #[arg(long, conflicts_with = "from_plan", value_parser = detectors::parse_duration)]
+        older_than: Option<std::time::Duration>,
     },
     /// Fast-delete explicit file or directory paths using sweep's parallel engine. Dry-run unless --execute is given.
     Rm {
@@ -139,6 +145,9 @@ enum Command {
         /// Delete permanently via sweep's parallel fast-delete engine (default: Recycle Bin/Trash).
         #[arg(long)]
         permanent: bool,
+        /// Skip pre-delete snapshot/recheck double-walk for maximum speed on disposable directories (protected-path & symlink guardrails still enforced).
+        #[arg(long)]
+        fast: bool,
         /// Skip the confirmation prompt (required together with --json --execute).
         #[arg(long)]
         yes: bool,
@@ -149,8 +158,27 @@ enum Command {
         #[arg(long)]
         progress: bool,
         /// Drift verification mode for snapshots: `metadata` (fast default) or `content` (full SHA-256).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "fast")]
         verify: Option<String>,
+    },
+    /// Compare two `sweep scan --json` snapshots (or one snapshot against live disk) to see what grew.
+    Diff {
+        /// Path to the earlier `sweep scan --json` report.
+        before: PathBuf,
+        /// Path to the later `sweep scan --json` report (omit when using --live).
+        after: Option<PathBuf>,
+        /// Scan `before.root` live right now instead of reading a second JSON file.
+        #[arg(long, conflicts_with = "after")]
+        live: bool,
+        /// Max diff entries to show.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Hide changes smaller than this magnitude (e.g. 10MB, 500MB).
+        #[arg(long, default_value = "10MB", value_parser = parse_size)]
+        min_delta: u64,
+        /// Machine-readable JSON diff report.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or explicitly empty the Recycle Bin on selected drives.
     Bin {
@@ -296,9 +324,13 @@ fn run() -> Result<i32> {
             roots,
             no_docker,
             include_caches,
+            older_than,
         } => {
             let ctx = build_ctx(&roots, no_docker, include_caches)?;
-            let findings = detectors::scan_all(&ctx);
+            let mut findings = detectors::scan_all(&ctx);
+            if let Some(min_age) = older_than {
+                findings = detectors::filter_older_than(findings, min_age);
+            }
             let recommendations = recommendations(&findings);
             if json {
                 println!(
@@ -339,6 +371,7 @@ fn run() -> Result<i32> {
             no_docker,
             verify,
             include_caches,
+            older_than,
         } => {
             let include = Safety::parse_level(&only)
                 .with_context(|| format!("--only must be safe, caution or all (got {only})"))?;
@@ -375,9 +408,12 @@ fn run() -> Result<i32> {
                 validate_ids(&id)?;
                 let ctx = build_ctx(&roots, no_docker, include_caches)?;
                 let discovery_started = std::time::Instant::now();
-                let findings = cleanup_stage("Discovering", progress || !json, |_| {
+                let mut findings = cleanup_stage("Discovering", progress || !json, |_| {
                     detectors::scan_selected(&ctx, &id)
                 })?;
+                if let Some(min_age) = older_than {
+                    findings = detectors::filter_older_than(findings, min_age);
+                }
                 discovery_seconds = discovery_started.elapsed().as_secs_f64();
                 planning_started = std::time::Instant::now();
                 let needs_snapshot = execute || save_plan.is_some();
@@ -477,6 +513,7 @@ fn run() -> Result<i32> {
             paths,
             execute,
             permanent,
+            fast,
             yes,
             json,
             progress,
@@ -485,11 +522,20 @@ fn run() -> Result<i32> {
             &paths,
             execute,
             permanent,
+            fast,
             yes,
             json,
             progress,
             verify.as_deref(),
         ),
+        Command::Diff {
+            before,
+            after,
+            live,
+            top,
+            min_delta,
+            json,
+        } => run_diff(&before, after.as_deref(), live, top, min_delta, json),
         Command::Bin {
             drive,
             execute,
@@ -543,10 +589,12 @@ fn cleanup_stage<T>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_rm(
     paths: &[PathBuf],
     execute: bool,
     permanent: bool,
+    fast: bool,
     yes: bool,
     json: bool,
     progress: bool,
@@ -567,6 +615,62 @@ fn run_rm(
         force_danger: false,
     };
     let total_started = std::time::Instant::now();
+    if fast && execute {
+        if !json {
+            println!(
+                "Fast-delete ({}) targets ({}):",
+                if permanent {
+                    "permanent!"
+                } else {
+                    "Recycle Bin"
+                },
+                paths.len()
+            );
+            for p in paths {
+                println!("  - {}", p.display());
+            }
+            if !yes && !confirm_human()? {
+                println!("Aborted. Nothing deleted.");
+                return Ok(0);
+            }
+        }
+        let execution_started = std::time::Instant::now();
+        let receipt = if progress || !json {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<cleaner::CleanProgress>(64);
+            let printer = std::thread::spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    eprintln!(
+                        "  [{:>3}/{}] {:>10}  {}{}",
+                        ev.done,
+                        ev.total,
+                        format_bytes(ev.bytes),
+                        if ev.ok { "" } else { "FAILED  " },
+                        ev.label
+                    );
+                }
+            });
+            let r = cleaner::execute_fast_rm(paths, !permanent, Some(tx));
+            printer
+                .join()
+                .map_err(|_| anyhow::anyhow!("fast-rm progress thread panicked"))?;
+            r
+        } else {
+            cleaner::execute_fast_rm(paths, !permanent, None)
+        };
+        if json {
+            let mut output = serde_json::to_value(&receipt)?;
+            output["timings"] = serde_json::json!({
+                "planning_seconds": 0.0,
+                "execution_seconds": execution_started.elapsed().as_secs_f64(),
+                "total_seconds": total_started.elapsed().as_secs_f64(),
+            });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        } else {
+            print_receipt_human(&receipt, &opts);
+            eprintln!("Elapsed: {:.2}s", execution_started.elapsed().as_secs_f64());
+        }
+        return Ok(if receipt.errors.is_empty() { 0 } else { 2 });
+    }
     let planning_started = std::time::Instant::now();
     let plan = if execute {
         cleanup_stage("Fingerprinting preview", progress || !json, |counters| {
@@ -634,6 +738,89 @@ fn run_rm(
     print_receipt_human(&receipt, &opts);
     eprintln!("Elapsed: {:.2}s", started.elapsed().as_secs_f64());
     Ok(if receipt.errors.is_empty() { 0 } else { 2 })
+}
+
+fn run_diff(
+    before_path: &std::path::Path,
+    after_path: Option<&std::path::Path>,
+    live: bool,
+    top: usize,
+    min_delta: u64,
+    json: bool,
+) -> Result<i32> {
+    let before_bytes = std::fs::read(before_path)
+        .with_context(|| format!("cannot read before snapshot {}", before_path.display()))?;
+    let before: sweep_core::ScanReport = serde_json::from_slice(&before_bytes)
+        .with_context(|| format!("invalid scan JSON in {}", before_path.display()))?;
+    let after: sweep_core::ScanReport = if live {
+        // Match the `before` snapshot's entry cap so unchanged entries below
+        // `before`'s cutoff are not falsely reported as Added.
+        let opts = ScanOptions {
+            top: before.entries.len().max(top),
+            min_bytes: min_delta.min(1024 * 1024),
+            min_file_bytes: 10 * 1024 * 1024,
+            same_filesystem: true,
+        };
+        let live_report = scanner::scan_dir(&before.root, &opts, None)
+            .with_context(|| format!("cannot live-scan {}", before.root.display()))?;
+        if !live_report.complete && !json {
+            eprintln!(
+                "Warning: live scan was partial ({} permission denied, {} vanished); some entries may appear removed.",
+                live_report.issues.permission_denied, live_report.issues.not_found
+            );
+        }
+        live_report
+    } else if let Some(ap) = after_path {
+        let after_bytes = std::fs::read(ap)
+            .with_context(|| format!("cannot read after snapshot {}", ap.display()))?;
+        let parsed: sweep_core::ScanReport = serde_json::from_slice(&after_bytes)
+            .with_context(|| format!("invalid scan JSON in {}", ap.display()))?;
+        if parsed.root != before.root {
+            bail!(
+                "snapshot roots differ ({} vs {}); compare snapshots of the same root",
+                before.root.display(),
+                parsed.root.display()
+            );
+        }
+        parsed
+    } else {
+        bail!("provide either AFTER snapshot JSON or --live");
+    };
+    let report = sweep_core::diff::compare_reports(&before, &after, top, min_delta);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let sign = if report.delta_bytes >= 0 { "+" } else { "-" };
+        println!(
+            "Disk diff on {}: {} → {} ({}{})",
+            report.root.display(),
+            format_bytes(report.before_total_bytes),
+            format_bytes(report.after_total_bytes),
+            sign,
+            format_bytes(report.delta_bytes.unsigned_abs())
+        );
+        println!("{:-<64}", "");
+        if report.entries.is_empty() {
+            println!("No changes at or above {}.", format_bytes(min_delta));
+        } else {
+            for e in &report.entries {
+                let s = if e.delta_bytes >= 0 { "+" } else { "-" };
+                let tag = match e.status {
+                    sweep_core::diff::DiffStatus::Added => "ADDED  ",
+                    sweep_core::diff::DiffStatus::Grew => "GREW   ",
+                    sweep_core::diff::DiffStatus::Shrank => "SHRANK ",
+                    sweep_core::diff::DiffStatus::Removed => "REMOVED",
+                };
+                println!(
+                    "  {:>10}  [{}]  {}",
+                    format!("{s}{}", format_bytes(e.delta_bytes.unsigned_abs())),
+                    tag,
+                    e.path.display()
+                );
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn parse_drive(value: &str) -> Result<char, String> {

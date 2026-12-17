@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.0 — 2026-12-17
+
+- **Single-syscall Windows snapshot probes (`probe_handle`):** Combined `file.metadata()` and `identity()` into a single `GetFileInformationByHandle` call per file/directory with version-stable binary metadata digests (no `DefaultHasher` on `SystemTime`).
+- **Ultra-fast disposable deletion (`sweep rm --fast`):** Opt-in `--fast` flag skips the double-walk snapshot+recheck on disposable directories while keeping all protected-path guardrails, TOCTOU ancestor/symlink re-checks, progress reporting, and parallel NTFS `POSIX_SEMANTICS` deletion.
+- **New `ai-caches` detector:** Detects HuggingFace Hub (`HF_HUB_CACHE` / `HF_HOME`), PyTorch (`TORCH_HOME`), Whisper, Ollama (`Manual`), LM Studio (`Manual`), Codex old standalone releases (keeping newest non-empty release), and Codex generated images (`Manual`).
+- **Stale project filter (`--older-than <DURATION>`):** Filter `sweep clean` and `sweep detectors` to only targets with no files modified more recently than e.g. `30d`, `7d`, `24h`, or `2w` (parallelized with `rayon`, fail-closed on links and errors, Windows long-path safe).
+- **Disk bloat tracker (`sweep diff`):** Compare two `sweep scan --json` snapshots (or one snapshot against `--live` disk) to pinpoint exactly which directories grew or shrank (`--json` ready for AI agents).
+- **Cross-platform Release CI (`.github/workflows/release.yml`):** Automated Windows x64, Linux x64, and macOS arm64 builds + `SHA256SUMS.txt` on `v*` tags.
+
 ## v0.6.0 — 2026-12-17
 
 - **Parallel Windows NTFS Fast-Delete (`POSIX_SEMANTICS`):** Permanent directory and file deletion on Windows 10/11 now uses `FileDispositionInfoEx` (`FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`) across parallel rayon workers, deleting read-only files in a single syscall with immediate directory-entry unlinking, zero-syscall `WIN32_FIND_DATAW` entry metadata, proper Windows directory-symlink handling, and automatic per-tree fallback on non-NTFS volumes.

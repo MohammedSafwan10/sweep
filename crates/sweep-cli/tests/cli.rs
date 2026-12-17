@@ -419,3 +419,124 @@ fn clean_include_caches_cleans_idle_uv_and_gradle_caches() {
     assert!(!gradle_old.exists());
     assert!(!gradle_new_transforms.exists());
 }
+
+#[test]
+fn rm_fast_deletes_disposable_tree_and_refuses_protected_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("disposable-build");
+    fs::create_dir_all(target.join("sub")).unwrap();
+    fs::write(target.join("sub/a.bin"), vec![9u8; 8192]).unwrap();
+
+    let out = sweep()
+        .args([
+            "rm",
+            &target.display().to_string(),
+            "--permanent",
+            "--fast",
+            "--execute",
+            "--yes",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let val: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(val["dry_run"], false);
+    assert_eq!(val["freed_bytes"], 8192);
+    assert!(val["errors"].as_array().unwrap().is_empty());
+    assert!(!target.exists());
+}
+
+#[test]
+fn diff_live_detects_new_bloat_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("disk");
+    fs::create_dir_all(workspace.join("base")).unwrap();
+    fs::write(workspace.join("base/a.bin"), vec![0u8; 2048]).unwrap();
+
+    let before_json = tmp.path().join("before.json");
+    let scan_out = sweep()
+        .args([
+            "scan",
+            &workspace.display().to_string(),
+            "--min-size",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    fs::write(&before_json, &scan_out).unwrap();
+
+    // Grow disk with a new bloat folder.
+    fs::create_dir_all(workspace.join("bloat")).unwrap();
+    fs::write(workspace.join("bloat/big.bin"), vec![1u8; 16384]).unwrap();
+
+    let diff_out = sweep()
+        .args([
+            "diff",
+            &before_json.display().to_string(),
+            "--live",
+            "--min-delta",
+            "1KB",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let diff: Value = serde_json::from_slice(&diff_out).unwrap();
+    assert_eq!(diff["schema_version"], 1);
+    assert_eq!(diff["delta_bytes"], 16384);
+    let entries = diff["entries"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|e| e["status"] == "added" && e["delta_bytes"] == 16384));
+}
+
+#[test]
+fn clean_older_than_skips_fresh_projects_and_keeps_stale_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh_proj = tmp.path().join("projects/fresh");
+    let stale_proj = tmp.path().join("projects/stale");
+    fs::create_dir_all(fresh_proj.join("target")).unwrap();
+    fs::create_dir_all(stale_proj.join("target")).unwrap();
+    fs::write(fresh_proj.join("Cargo.toml"), "[package]\nname=\"fresh\"\n").unwrap();
+    fs::write(stale_proj.join("Cargo.toml"), "[package]\nname=\"stale\"\n").unwrap();
+    fs::write(fresh_proj.join("target/a.bin"), vec![1u8; 4096]).unwrap();
+    let stale_file = stale_proj.join("target/b.bin");
+    fs::write(&stale_file, vec![2u8; 4096]).unwrap();
+
+    let old_ts = filetime::FileTime::from_system_time(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 * 24 * 45),
+    );
+    filetime::set_file_mtime(&stale_file, old_ts).unwrap();
+    filetime::set_file_mtime(stale_proj.join("target"), old_ts).unwrap();
+
+    let out = isolated(tmp.path())
+        .args([
+            "clean",
+            "--roots",
+            &tmp.path().join("projects").display().to_string(),
+            "--id",
+            "cargo",
+            "--older-than",
+            "30d",
+            "--no-docker",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let val: Value = serde_json::from_slice(&out).unwrap();
+    let removed = val["removed"].as_array().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert!(removed[0]["path"].as_str().unwrap().contains("stale"));
+}

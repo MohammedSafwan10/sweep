@@ -131,6 +131,229 @@ pub fn plan_paths(
     planned
 }
 
+/// Fast-path execution for `sweep rm --fast --execute`: skips the double-walk
+/// snapshot + drift recheck while STILL enforcing all protected-path guardrails,
+/// ancestor link/reparse validation, top-level symlink refusal, deduplication,
+/// and volume space accounting.
+pub fn execute_fast_rm(
+    paths: &[PathBuf],
+    to_trash: bool,
+    progress: Option<std::sync::mpsc::SyncSender<CleanProgress>>,
+) -> CleanReceipt {
+    let mut receipt = CleanReceipt {
+        schema_version: SCHEMA_VERSION,
+        dry_run: false,
+        freed_bytes: 0,
+        removed: Vec::new(),
+        skipped: Vec::new(),
+        errors: Vec::new(),
+        space_changes: Vec::new(),
+        execution_timings: None,
+    };
+    let mut valid_targets: Vec<(PathBuf, bool, String)> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for path in paths {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+        if let Some(reason) = is_protected_rm_path(path) {
+            receipt.skipped.push(SkippedItem {
+                label,
+                safety: crate::model::Safety::Caution,
+                reason,
+            });
+            continue;
+        }
+        let is_dir = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                receipt.skipped.push(SkippedItem {
+                    label,
+                    safety: crate::model::Safety::Caution,
+                    reason: "path already gone".to_string(),
+                });
+                continue;
+            }
+            Err(e) => {
+                receipt
+                    .errors
+                    .push(format!("{}: cannot stat path: {e}", path.display()));
+                continue;
+            }
+            Ok(meta) if crate::scanner::metadata_is_link_or_reparse(&meta) => {
+                receipt.skipped.push(SkippedItem {
+                    label,
+                    safety: crate::model::Safety::Caution,
+                    reason: "refused: path is a symbolic link or reparse point".to_string(),
+                });
+                continue;
+            }
+            Ok(meta) => meta.is_dir(),
+        };
+        let canon = match std::fs::canonicalize(path) {
+            Ok(c) => c,
+            Err(e) => {
+                receipt
+                    .errors
+                    .push(format!("{}: cannot resolve path: {e}", path.display()));
+                continue;
+            }
+        };
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        valid_targets.push((canon, is_dir, label));
+    }
+    // Drop nested children already covered by an ancestor target.
+    let roots: Vec<PathBuf> = valid_targets.iter().map(|(p, _, _)| p.clone()).collect();
+    let targets: Vec<(PathBuf, bool, String)> = valid_targets
+        .into_iter()
+        .filter(|(p, _, _)| !roots.iter().any(|other| p != other && p.starts_with(other)))
+        .collect();
+
+    if targets.is_empty() {
+        return receipt;
+    }
+
+    let mut before = std::collections::BTreeMap::new();
+    for (p, _, _) in &targets {
+        if let Some(root) = crate::space::volume_root(p) {
+            if let Ok(available) = fs4::available_space(&root) {
+                before.entry(root).or_insert(available);
+            }
+        }
+    }
+
+    let total = targets.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let deletion_micros = std::sync::atomic::AtomicU64::new(0);
+    let via = if to_trash { "trash" } else { "permanent" };
+
+    let run_one = |(path, is_dir, label): &(PathBuf, bool, String)| -> (Result<RemovedItem, String>, Vec<String>) {
+        let mut warnings = Vec::new();
+        // Re-verify ancestors and target link/type immediately before deletion
+        // to close TOCTOU symlink/junction swap windows.
+        if let Err(reason) = validate_ancestors(path) {
+            return (Err(format!("{label} ({}): {reason}", path.display())), warnings);
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if crate::scanner::metadata_is_link_or_reparse(&meta) => {
+                return (
+                    Err(format!(
+                        "{label} ({}): refused: became a symbolic link or reparse point",
+                        path.display()
+                    )),
+                    warnings,
+                );
+            }
+            Ok(meta) if meta.is_dir() != *is_dir => {
+                return (
+                    Err(format!(
+                        "{label} ({}): refused: entry type changed before deletion",
+                        path.display()
+                    )),
+                    warnings,
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return (
+                    Err(format!("{label} ({}): re-stat failed: {e}", path.display())),
+                    warnings,
+                );
+            }
+        }
+        let started = std::time::Instant::now();
+        let outcome: Result<u64, String> = if to_trash {
+            let bytes = if *is_dir {
+                crate::scanner::size_of_dir(path).0
+            } else {
+                std::fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0)
+            };
+            delete_path(path, *is_dir, true).map(|()| bytes)
+        } else if *is_dir {
+            let (bytes, mut errs) = delete_tree(path);
+            if path.exists() {
+                let detail = if errs.is_empty() {
+                    "tree still exists after deletion".to_string()
+                } else {
+                    errs.join("; ")
+                };
+                Err(detail)
+            } else {
+                warnings.append(&mut errs);
+                Ok(bytes)
+            }
+        } else {
+            let len = std::fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+            delete_path(path, false, false).map(|()| len)
+        };
+        deletion_micros.fetch_add(
+            started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let ok = outcome.is_ok();
+        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if let Some(tx) = &progress {
+            let _ = tx.try_send(CleanProgress {
+                done: n,
+                total,
+                bytes: outcome.as_ref().copied().unwrap_or(0),
+                label: label.clone(),
+                ok,
+            });
+        }
+        match outcome {
+            Ok(bytes) => (
+                Ok(RemovedItem {
+                    path: path.clone(),
+                    bytes,
+                    via: via.to_string(),
+                    safety: crate::model::Safety::Caution,
+                }),
+                warnings,
+            ),
+            Err(e) => (Err(format!("{label} ({}): {e}", path.display())), warnings),
+        }
+    };
+
+    let results: Vec<(Result<RemovedItem, String>, Vec<String>)> = if to_trash {
+        targets.iter().map(run_one).collect()
+    } else {
+        use rayon::prelude::*;
+        targets.par_iter().map(run_one).collect()
+    };
+    for (res, mut warnings) in results {
+        receipt.errors.append(&mut warnings);
+        match res {
+            Ok(removed) => {
+                receipt.freed_bytes = receipt.freed_bytes.saturating_add(removed.bytes);
+                receipt.removed.push(removed);
+            }
+            Err(e) => receipt.errors.push(e),
+        }
+    }
+    receipt.execution_timings = Some(crate::model::ExecutionTimings {
+        recheck_worker_seconds: 0.0,
+        deletion_worker_seconds: deletion_micros.load(std::sync::atomic::Ordering::Relaxed) as f64
+            / 1_000_000.0,
+    });
+    receipt.space_changes = before
+        .into_iter()
+        .map(|(volume_root, available_before)| {
+            let available_after = fs4::available_space(&volume_root).ok();
+            crate::model::SpaceChange {
+                volume_root,
+                available_before,
+                available_after,
+            }
+        })
+        .collect();
+    receipt
+}
+
 /// Guardrail for `sweep rm`: refuses roots, `..`, OS critical directories,
 /// the user's home directory itself, and top-level user profile folders
 /// (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`,
@@ -214,6 +437,9 @@ pub fn is_protected_rm_path(path: &Path) -> Option<String> {
             "/Applications",
             "/Users",
             "/home",
+            "/private",
+            "/private/etc",
+            "/private/var",
         ];
         let s = display.to_string_lossy();
         let trimmed = if s == "/" {
@@ -250,6 +476,8 @@ pub fn is_protected_rm_path(path: &Path) -> Option<String> {
         if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
             protected_home.push(PathBuf::from(roaming));
         }
+        #[cfg(target_os = "macos")]
+        protected_home.push(home.join("Library"));
         for p in protected_home {
             if let Ok(cp) = std::fs::canonicalize(&p) {
                 if canon == cp {
